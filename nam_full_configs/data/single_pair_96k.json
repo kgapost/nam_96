@@ -18,8 +18,8 @@
         "ny": null
     },
     "common": {
-        "x_path": "C:\\path\\to\\input_96k.wav",
-        "y_path": "C:\\path\\to\\output_96k.wav",
+        "x_path": "/path/to/input_96k.wav",
+        "y_path": "/path/to/output_96k.wav",
         "delay": 0,
         "allow_unequal_lengths": true
     },

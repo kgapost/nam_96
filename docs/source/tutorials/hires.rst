@@ -131,3 +131,10 @@ Worst ASR (4 kHz tone, loud)                    -28.6 dB       -44.8 dB
 
 Accuracy is the same or slightly better, and aliasing on high notes is 16-27 dB
 lower.
+
+To reproduce this (the simulation needs about 5 GB of RAM; training takes about
+40 minutes on a GTX 1650):
+
+.. code-block:: console
+
+   $ python experiments/run_ab.py --v3-input input.wav

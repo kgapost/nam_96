@@ -139,3 +139,6 @@ nam/train/gui/_resources/settings.json
 
 # Resources downloaded into tests/
 tests/resources/*.reapeaks
+
+# nam_96 experiment work folder (audio, checkpoints)
+experiments/work/

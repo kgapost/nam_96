@@ -77,7 +77,7 @@ def _plot(
             )
         return
     with _torch.no_grad():
-        tx = len(ds.x) / 48_000
+        tx = len(ds.x) / (getattr(ds, "sample_rate", None) or 48_000)
         print(f"Run (t={tx:.2f})")
         t0 = _time()
         output = model(ds.x).cpu().numpy()
@@ -305,12 +305,14 @@ def main(
         model.net.sample_rate = dataset_train.sample_rate
         _handshake_datasets(model, dataset_train, dataset_validation)
         if make_plots:
+            # Same time window (~2.08 s to ~2.29 s) at any sample rate
+            rate_factor = (dataset_validation.sample_rate or 48_000) / 48_000
             _plot(
                 model,
                 dataset_validation,
                 savefig=_Path(outdir, "comparison.png"),
-                window_start=100_000,
-                window_end=110_000,
+                window_start=int(100_000 * rate_factor),
+                window_end=int(110_000 * rate_factor),
                 show=False,
             )
             _plot(model, dataset_validation, show=not no_show)

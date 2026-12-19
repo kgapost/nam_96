@@ -264,6 +264,30 @@ class _DataInfo(_BaseModel):
     noise_interval: _Tuple[int, int]
     blip_locations: _Sequence[_Sequence[int]]
 
+    def scaled(self, factor: int) -> "_DataInfo":
+        """
+        The same layout for the standard file resampled to `factor` times its sample
+        rate (e.g. factor=2 for a 48 kHz file upsampled to 96 kHz). All positions
+        and durations are in samples, so they are multiplied by `factor`.
+        """
+        if int(factor) != factor or factor < 1:
+            raise ValueError(f"Scale factor must be a positive integer; got {factor}")
+        factor = int(factor)
+        return _DataInfo(
+            major_version=self.major_version,
+            rate=None if self.rate is None else self.rate * factor,
+            t_blips=self.t_blips * factor,
+            first_blips_start=self.first_blips_start * factor,
+            t_validate=self.t_validate * factor,
+            train_start=self.train_start * factor,
+            validation_start=self.validation_start * factor,
+            noise_interval=tuple(i * factor for i in self.noise_interval),
+            blip_locations=tuple(
+                tuple(i * factor for i in locations)
+                for locations in self.blip_locations
+            ),
+        )
+
 
 _V1_DATA_INFO = _DataInfo(
     major_version=1,
@@ -363,12 +387,17 @@ def _calibrate_latency_v_all(
     rel_threshold=_DELAY_CALIBRATION_REL_THRESHOLD,
     safety_factor=_DELAY_CALIBRATION_SAFETY_FACTOR,
     _override_suppress_plots: bool = False,
+    lookahead: int = 1_000,
+    lookback: int = 10_000,
 ) -> _metadata.LatencyCalibration:
     """
     Calibrate the delay in teh input-output pair based on blips.
     This only uses the blips in the first set of blip locations!
 
     :param y: The output audio, in complete.
+    :param lookahead: How many samples before each blip to search (and the most
+        negative delay that can be reported).
+    :param lookback: How many samples after each blip to search.
     """
 
     def report_any_latency_warnings(
@@ -410,8 +439,6 @@ def _calibrate_latency_v_all(
             not_detected=False,
         )
 
-    lookahead = 1_000
-    lookback = 10_000
     # Calibrate the level for the trigger:
     y = y[data_info.first_blips_start : data_info.first_blips_start + data_info.t_blips]
     background_level = _np.max(
@@ -1010,7 +1037,7 @@ def _plot(
     net = getattr(model, "net", model)
     num_submodels = getattr(net, "num_submodels", 1)
     with _torch.no_grad():
-        tx = len(ds.x) / 48_000
+        tx = len(ds.x) / (getattr(ds, "sample_rate", None) or 48_000)
         print(f"Run (t={tx:.2f} sec)")
         t0 = _time()
         output = model(ds.x).cpu().numpy()

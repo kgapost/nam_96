@@ -1,0 +1,81 @@
+{
+    "_notes": [
+        "XL WaveNet for 96 kHz data (32/16 channels, Tanh).",
+        "Each layer array has 11 dilated layers (1..1024) instead of 10 (1..512): receptive field 8189 samples = 85.3 ms at 96 kHz, the same time span as the standard 4093 samples at 48 kHz. The extra dilation-1 layer covers the extra octave (24-48 kHz).",
+        "Tanh is kept on purpose: smooth activations alias less than kinked ones like (Leaky)ReLU (Sato & Smith, DAFx25).",
+        "Plugin CPU: about 9x that of a 48 kHz Standard model (2x samples per second, plus model size).",
+        "Loss: MSE + MRSTFT (weight 5e-4) with ESR for picking the best checkpoint, as in NAM's default trainer. The MRSTFT windows are automatically doubled at 96 kHz (mrstft_scale_with_sample_rate).",
+        "lr_scheduler gamma 0.99426 decays the learning rate to 1% over 800 epochs (learning/hq_96k.json). If you change max_epochs, set gamma = 0.01 ** (1 / max_epochs)."
+    ],
+    "net": {
+        "name": "WaveNet",
+        "config": {
+            "layers_configs": [
+                {
+                    "condition_size": 1,
+                    "input_size": 1,
+                    "channels": 32,
+                    "head": {
+                        "out_channels": 16,
+                        "kernel_size": 1,
+                        "bias": false
+                    },
+                    "kernel_size": 3,
+                    "dilations": [
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        32,
+                        64,
+                        128,
+                        256,
+                        512,
+                        1024
+                    ],
+                    "activation": "Tanh"
+                },
+                {
+                    "condition_size": 1,
+                    "input_size": 32,
+                    "channels": 16,
+                    "head": {
+                        "out_channels": 1,
+                        "kernel_size": 1,
+                        "bias": true
+                    },
+                    "kernel_size": 3,
+                    "dilations": [
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        32,
+                        64,
+                        128,
+                        256,
+                        512,
+                        1024
+                    ],
+                    "activation": "Tanh"
+                }
+            ],
+            "head_scale": 0.02
+        }
+    },
+    "loss": {
+        "val_loss": "esr",
+        "mrstft_weight": 0.0005
+    },
+    "optimizer": {
+        "lr": 0.004
+    },
+    "lr_scheduler": {
+        "class": "ExponentialLR",
+        "kwargs": {
+            "gamma": 0.99426
+        }
+    }
+}

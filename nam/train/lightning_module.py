@@ -47,6 +47,25 @@ from ..util import init as _init
 
 logger = _logging.getLogger(__name__)
 
+# auraloss' MultiResolutionSTFTLoss defaults (in samples; tuned at 48 kHz)
+_MRSTFT_DEFAULT_SIZES = {
+    "fft_sizes": (1024, 2048, 512),
+    "hop_sizes": (120, 240, 50),
+    "win_lengths": (600, 1200, 240),
+}
+_MRSTFT_REFERENCE_SAMPLE_RATE = 48_000
+
+
+def mrstft_sample_rate_factor(sample_rate: _Optional[float]) -> int:
+    """
+    Integer factor by which to stretch the MRSTFT analysis (in samples) so it spans
+    the same time as it does at 48 kHz: 1 at 44.1/48 kHz (or unknown), 2 at
+    88.2/96 kHz, 4 at 176.4/192 kHz.
+    """
+    if sample_rate is None or sample_rate <= 0:
+        return 1
+    return max(1, int(round(sample_rate / _MRSTFT_REFERENCE_SAMPLE_RATE)))
+
 
 class ValidationLoss(_Enum):
     """
@@ -81,7 +100,14 @@ class LossConfig(_InitializableFromConfig):
         provided, then it must match the name of a custom loss.
     :param pre_emph_coef: Coefficient of 1st-order pre-emphasis filter from
         https://www.mdpi.com/2076-3417/10/3/766. Paper value: 0.95.
-    :param pre_
+    :param mrstft_kwargs: Optional keyword arguments for auraloss'
+        `MultiResolutionSTFTLoss` (e.g. `fft_sizes`, `hop_sizes`, `win_lengths`).
+        If omitted, auraloss' defaults are used.
+    :param mrstft_scale_with_sample_rate: If True, multiply the MRSTFT FFT, hop and
+        window sizes (which are in samples) by `round(sample_rate / 48000)` so that
+        the analysis windows span the same time (and the same Hz per bin) as they
+        were tuned for at 48 kHz. E.g. at 96 kHz the default 512/1024/2048 FFTs
+        become 1024/2048/4096. No effect at 44.1 or 48 kHz.
     """
 
     class ValLossNameError(ValueError):
@@ -102,6 +128,8 @@ class LossConfig(_InitializableFromConfig):
     pre_emph_mrstft_weight: _Optional[float] = None
     pre_emph_mrstft_coef: _Optional[float] = None
     custom_losses: _Optional[_Dict[str, _CustomLoss]] = None
+    mrstft_kwargs: _Optional[_Dict[str, _Any]] = None
+    mrstft_scale_with_sample_rate: bool = True
 
     @classmethod
     def parse_config(cls, config):
@@ -167,6 +195,10 @@ class LossConfig(_InitializableFromConfig):
             "pre_emph_mrstft_weight": config.get("pre_emph_mrstft_weight"),
             "pre_emph_mrstft_coef": config.get("pre_emph_mrstft_coef"),
             "custom_losses": custom_losses,
+            "mrstft_kwargs": config.get("mrstft_kwargs"),
+            "mrstft_scale_with_sample_rate": config.get(
+                "mrstft_scale_with_sample_rate", True
+            ),
         }
 
     def apply_mask(self, *args):
@@ -443,6 +475,27 @@ class LightningModule(_pl.LightningModule, _InitializableFromConfig):
             ]
         return _mse(preds, targets)
 
+    def _get_mrstft_kwargs(self) -> _Dict[str, _Any]:
+        """
+        Keyword arguments for the MRSTFT loss module, with the FFT/hop/window sizes
+        scaled to the sample rate of the model if requested.
+        """
+        kwargs = dict(self._loss_config.mrstft_kwargs or {})
+        factor = mrstft_sample_rate_factor(
+            getattr(self.net, "sample_rate", None)
+            if self._loss_config.mrstft_scale_with_sample_rate
+            else None
+        )
+        if factor != 1:
+            for key, default in _MRSTFT_DEFAULT_SIZES.items():
+                kwargs[key] = [factor * int(v) for v in kwargs.get(key, default)]
+            logger.info(
+                f"MRSTFT sizes scaled by {factor} for sample rate "
+                f"{self.net.sample_rate}: "
+                + ", ".join(f"{k}={kwargs[k]}" for k in _MRSTFT_DEFAULT_SIZES)
+            )
+        return kwargs
+
     def _mrstft_loss(
         self,
         preds: _torch.Tensor,
@@ -459,7 +512,9 @@ class LightningModule(_pl.LightningModule, _InitializableFromConfig):
         :return: ()
         """
         if self._mrstft is None:
-            self._mrstft = _auraloss.freq.MultiResolutionSTFTLoss()
+            self._mrstft = _auraloss.freq.MultiResolutionSTFTLoss(
+                **self._get_mrstft_kwargs()
+            )
         backup_device = "cpu"
 
         if pre_emph_coef is not None:

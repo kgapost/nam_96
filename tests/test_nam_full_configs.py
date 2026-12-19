@@ -48,7 +48,9 @@ def test_config_loads_as_json(path):
 # --- Data configs: same usage as full.main -> init_dataset ---
 
 
-def _make_wav_pair(tmp_path, num_seconds=10, rate=48_000, prefix=""):
+def _make_wav_pair(tmp_path, num_seconds=30, rate=48_000, prefix=""):
+    # 30 s: long enough for configs that use the NAM v3 layout (train from 10 s to
+    # 9 s before the end).
     """Create two same-length mono wav files; return (x_path, y_path)."""
     n = num_seconds * rate
     x = (np.random.rand(n).astype(np.float64) - 0.5) * 0.5

@@ -7,5 +7,6 @@ Tutorials
    colab
    gui
    full
+   hires
    packed-training
    calibration

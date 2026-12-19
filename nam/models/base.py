@@ -10,6 +10,7 @@ steps)
 import abc as _abc
 import importlib as _importlib
 import math as _math
+from fractions import Fraction as _Fraction
 from typing import Any as _Any
 from typing import Dict as _Dict
 from typing import Optional as _Optional
@@ -19,6 +20,8 @@ from typing import Union as _Union
 import numpy as _np
 import torch as _torch
 import torch.nn as _nn
+from scipy.signal import firwin as _firwin
+from scipy.signal import resample_poly as _resample_poly
 from scipy.signal import sosfilt as _sosfilt
 
 from .._core import InitializableFromConfig as _InitializableFromConfig
@@ -61,6 +64,50 @@ _LOUDNESS_K_WEIGHTING_SOS = _np.array(
         [1.0, -2.0, 1.0, 1.0, -1.99004745483398, 0.99007225036621],
     ]
 )
+
+
+def resample_audio(
+    x: _np.ndarray,
+    rate_in: float,
+    rate_out: float,
+    passband_fraction: float = 0.9,
+    stopband_attenuation_db: float = 120.0,
+) -> _np.ndarray:
+    """
+    High-quality, zero-phase polyphase resampling (Kaiser-windowed sinc).
+
+    The low-pass is flat up to `passband_fraction` of the lower rate's Nyquist
+    frequency and reaches `stopband_attenuation_db` by that Nyquist frequency, so
+    nothing above the lower rate's Nyquist survives (no imaging when upsampling,
+    no aliasing when downsampling). Being linear-phase and centered, the output
+    stays time-aligned with the input.
+
+    :param x: (N,) signal
+    :param rate_in: Sample rate of `x`
+    :param rate_out: Desired sample rate
+    :return: (ceil(N * rate_out / rate_in),) float64 signal
+    """
+    x = _np.asarray(x, dtype=_np.float64)
+    if rate_in == rate_out:
+        return x.copy()
+    ratio = _Fraction(rate_out / rate_in).limit_denominator(100_000)
+    if all(float(r).is_integer() for r in (rate_in, rate_out)):
+        ratio = _Fraction(int(rate_out), int(rate_in))
+    up, down = ratio.numerator, ratio.denominator
+    # Filter runs at the intermediate rate (rate_in * up); normalize frequencies to
+    # that rate's Nyquist.
+    max_ud = max(up, down)
+    nyquist_low = 1.0 / max_ud  # Lower rate's Nyquist, relative to intermediate Nyquist
+    transition = (1.0 - passband_fraction) * nyquist_low
+    cutoff = nyquist_low - 0.5 * transition
+    beta = 0.1102 * (stopband_attenuation_db - 8.7)
+    # Kaiser's estimate of the filter length for this transition width & attenuation
+    num_taps = int(
+        _np.ceil((stopband_attenuation_db - 7.95) / (2.285 * _np.pi * transition))
+    )
+    num_taps += 1 - num_taps % 2  # Odd => integer group delay => exactly centered
+    h = _firwin(num_taps, cutoff, window=("kaiser", beta))
+    return _resample_poly(x, up, down, window=h)
 
 
 def _burst_train_loudness_db(y: _np.ndarray, num_input_samples: int) -> float:
@@ -196,14 +243,29 @@ class _Base(_nn.Module, _InitializableFromConfig, _Exportable):
         (see the module-level notes).  Players normalize with
         `gain = target - loudness` (target typically -18 dB).
 
+        The stimulus and the K-weighting are defined at 48 kHz. For a model that runs
+        at another sample rate (e.g. 96 kHz), the stimulus is resampled to the
+        model's rate, the model is run there, and its response is resampled back to
+        48 kHz before measuring, so the number means the same thing at any rate.
+
         :param gain: Multiplies input signal
         :param db: If `False`, return the equivalent linear amplitude instead.
         """
-        x = self._metadata_loudness_x().to(self.device)
-        y = self._at_nominal_settings(gain * x)
-        loudness = _burst_train_loudness_db(
-            y.detach().cpu().numpy().reshape(-1), num_input_samples=x.numel()
-        )
+        x = self._metadata_loudness_x()
+        num_input_samples = x.numel()
+        model_rate = self.sample_rate
+        resample = model_rate is not None and model_rate != _LOUDNESS_SAMPLE_RATE
+        if resample:
+            x = _torch.from_numpy(
+                resample_audio(x.numpy(), _LOUDNESS_SAMPLE_RATE, model_rate).astype(
+                    _np.float32
+                )
+            )
+        y = self._at_nominal_settings(gain * x.to(self.device))
+        y = y.detach().cpu().numpy().reshape(-1)
+        if resample:
+            y = resample_audio(y, model_rate, _LOUDNESS_SAMPLE_RATE)
+        loudness = _burst_train_loudness_db(y, num_input_samples=num_input_samples)
         if db:
             return loudness
         return 0.0 if loudness == -_math.inf else 10.0 ** (loudness / 20.0)

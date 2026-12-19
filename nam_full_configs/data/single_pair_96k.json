@@ -1,0 +1,34 @@
+{
+    "_notes": [
+        "96 kHz reamp of the NAM v3 input upsampled with `nam-hires make-input`.",
+        "Easiest: let `nam-hires prepare` write this file for you (it calibrates the delay and checks the data).",
+        "delay is in samples at 96 kHz (twice the 48 kHz number for the same latency).",
+        "ny=16384 at 96 kHz spans the same time as the standard 8192 at 48 kHz.",
+        "Training starts at 10 s, after the first validation segment of the v3 file, so the validation audio (repeated at the end) is never trained on.",
+        "The joint hook normalizes the target to -18 dBFS RMS like the simplified trainer; the export undoes it."
+    ],
+    "train": {
+        "start_seconds": 10.0,
+        "stop_seconds": -9.0,
+        "ny": 16384
+    },
+    "validation": {
+        "start_seconds": -9.0,
+        "stop_seconds": null,
+        "ny": null
+    },
+    "common": {
+        "x_path": "C:\\path\\to\\input_96k.wav",
+        "y_path": "C:\\path\\to\\output_96k.wav",
+        "delay": 0,
+        "allow_unequal_lengths": true
+    },
+    "joint": [
+        {
+            "name": "nam.data.normalize_joint_dataset_output",
+            "kwargs": {
+                "level_rms_dbfs": -18.0
+            }
+        }
+    ]
+}

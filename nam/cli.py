@@ -114,6 +114,15 @@ def nam_hello_world():
     print(msg)
 
 
+def nam_hires():
+    """
+    Entry point for the hi-res (e.g. 96 kHz) capture helper.
+    """
+    from nam.train.hires import main
+
+    main()
+
+
 def nam_full():
     parser = _ArgumentParser()
     parser.add_argument("data_config_path", type=str)

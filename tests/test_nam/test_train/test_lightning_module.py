@@ -270,3 +270,69 @@ def test_packed_best_checkpoint_records_distinct_checkpoints(tmp_path):
 
 if __name__ == "__main__":
     _pytest.main()
+
+
+@_pytest.mark.parametrize(
+    "sample_rate,expected",
+    ((None, 1), (44_100.0, 1), (48_000.0, 1), (88_200.0, 2), (96_000.0, 2), (192_000.0, 4)),
+)
+def test_mrstft_sample_rate_factor(sample_rate, expected):
+    assert _lightning_module.mrstft_sample_rate_factor(sample_rate) == expected
+
+
+def _stft_sizes(module):
+    return [
+        (f.fft_size, f.hop_size, f.win_length) for f in module._mrstft.stft_losses
+    ]
+
+
+@_pytest.mark.parametrize(
+    "sample_rate,expected",
+    (
+        (48_000.0, [(1024, 120, 600), (2048, 240, 1200), (512, 50, 240)]),
+        (96_000.0, [(2048, 240, 1200), (4096, 480, 2400), (1024, 100, 480)]),
+    ),
+)
+def test_mrstft_sizes_scale_with_sample_rate(sample_rate, expected):
+    """
+    At 96 kHz the MRSTFT windows are doubled so they span the same time (and the
+    same Hz per bin) as at 48 kHz.
+    """
+    obj = _lightning_module.LightningModule(
+        _MockBaseNet(1.0, sample_rate=sample_rate),
+        loss_config=_lightning_module.LossConfig(mrstft_weight=0.0002),
+    )
+    preds = _torch.randn((2, 8192))
+    obj._mrstft_loss(preds, _torch.randn(preds.shape))
+    assert _stft_sizes(obj) == expected
+
+
+def test_mrstft_scaling_can_be_disabled():
+    obj = _lightning_module.LightningModule(
+        _MockBaseNet(1.0, sample_rate=96_000.0),
+        loss_config=_lightning_module.LossConfig.init_from_config(
+            {"mrstft_weight": 0.0002, "mrstft_scale_with_sample_rate": False}
+        ),
+    )
+    preds = _torch.randn((2, 8192))
+    obj._mrstft_loss(preds, _torch.randn(preds.shape))
+    assert _stft_sizes(obj) == [(1024, 120, 600), (2048, 240, 1200), (512, 50, 240)]
+
+
+def test_mrstft_kwargs_from_config_are_scaled():
+    obj = _lightning_module.LightningModule(
+        _MockBaseNet(1.0, sample_rate=96_000.0),
+        loss_config=_lightning_module.LossConfig.init_from_config(
+            {
+                "mrstft_weight": 0.0002,
+                "mrstft_kwargs": {
+                    "fft_sizes": [256],
+                    "hop_sizes": [64],
+                    "win_lengths": [256],
+                },
+            }
+        ),
+    )
+    preds = _torch.randn((2, 4096))
+    obj._mrstft_loss(preds, _torch.randn(preds.shape))
+    assert _stft_sizes(obj) == [(512, 128, 512)]

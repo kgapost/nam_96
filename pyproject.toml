@@ -48,6 +48,7 @@ homepage = "https://github.com/sdatkinson/"
 [project.scripts]
 nam = "nam.cli:nam_gui"
 nam-full = "nam.cli:nam_full"
+nam-hires = "nam.cli:nam_hires"
 nam-hello-world = "nam.cli:nam_hello_world"
 
 [tool.setuptools_scm]

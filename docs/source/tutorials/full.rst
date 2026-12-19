@@ -63,6 +63,8 @@ for an example packed WaveNet), and copy to e.g.
 `default.json <https://github.com/sdatkinson/neural-amp-modeler/blob/main/nam_full_configs/learning/default.json>`_
 (for something more like a normal use case).
 
+.. note:: To capture and train at 96 kHz (less aliasing), see :doc:`hires`.
+
 Next, to train, open up a terminal. Activate your ``nam`` environment and call
 the training script with
 

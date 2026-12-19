@@ -134,6 +134,68 @@ def test_metadata_loudness_is_insensitive_to_input_level():
     assert quiet < center < loud
 
 
+@pytest.mark.parametrize("sample_rate", (44_100.0, 96_000.0, 192_000.0))
+def test_metadata_loudness_is_sample_rate_independent(sample_rate: float):
+    """
+    The stimulus is defined at 48 kHz; a model at another rate gets it resampled,
+    so a linear model must measure the same at any rate.
+    """
+    reference = MockBaseNet(1.7, sample_rate=48_000.0)._metadata_loudness()
+    other = MockBaseNet(1.7, sample_rate=sample_rate)._metadata_loudness()
+    assert other == pytest.approx(reference, abs=0.01)
+
+
+def test_metadata_gain_is_sample_rate_independent():
+    reference = MockCompressorNet(30.0, sample_rate=48_000.0)._metadata_gain()
+    hires = MockCompressorNet(30.0, sample_rate=96_000.0)._metadata_gain()
+    assert hires == pytest.approx(reference, abs=0.02)
+
+
+def test_metadata_loudness_runs_model_at_its_rate():
+    """
+    A 96 kHz model must see a 96 kHz stimulus (twice as many samples).
+    """
+    seen_lengths = []
+
+    class Recorder(MockBaseNet):
+        def _forward(self, x):
+            seen_lengths.append(x.shape[-1])
+            return x
+
+    n = base.BaseNet._metadata_loudness_x().numel()
+    Recorder(1.0, sample_rate=96_000.0)._metadata_loudness()
+    assert seen_lengths == [2 * n]
+
+
+class TestResampleAudio(object):
+    @pytest.mark.parametrize("f", (100.0, 1_000.0, 15_000.0, 21_000.0))
+    def test_passband_is_flat_and_aligned(self, f: float):
+        t = np.arange(48_000) / 48_000
+        y = base.resample_audio(np.sin(2 * np.pi * f * t), 48_000, 96_000)
+        assert len(y) == 96_000
+        t2 = np.arange(len(y)) / 96_000
+        middle = slice(5_000, -5_000)
+        assert np.max(np.abs(y[middle] - np.sin(2 * np.pi * f * t2)[middle])) < 1e-4
+
+    @pytest.mark.parametrize("f", (24_500.0, 30_000.0, 45_000.0))
+    def test_stopband_rejects_above_lower_nyquist(self, f: float):
+        t = np.arange(96_000) / 96_000
+        y = base.resample_audio(np.sin(2 * np.pi * f * t), 96_000, 48_000)
+        assert len(y) == 48_000
+        assert np.max(np.abs(y[3_000:-3_000])) < 10.0 ** (-110.0 / 20.0)
+
+    def test_same_rate_is_identity(self):
+        x = np.random.randn(1000)
+        assert np.array_equal(base.resample_audio(x, 48_000, 48_000), x)
+
+    def test_non_integer_ratio(self):
+        x = np.sin(2 * np.pi * 1_000.0 * np.arange(44_100) / 44_100)
+        y = base.resample_audio(x, 44_100, 48_000)
+        assert len(y) == 48_000
+        t = np.arange(48_000) / 48_000
+        assert np.max(np.abs(y[3_000:-3_000] - np.sin(2 * np.pi * 1_000 * t)[3_000:-3_000])) < 1e-4
+
+
 class TestSampleRate(object):
     """
     Tests for sample_rate interface

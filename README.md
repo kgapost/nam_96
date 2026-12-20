@@ -100,7 +100,7 @@ The owner asked for this on 2026-12-20:
 Decisions the owner already made:
 
 - **Two simulated rigs, a full grid each.** `amp` is the amp with compressor and sag, DI out. `rig_room` is the same amp into a 4x12 cab, recorded with a close mic and a room mic.
-- **100 epochs per model**, with the same recipe for all.
+- **200 epochs per model**, with the same recipe for all, including the control models. This was first planned as 100 for the GTX 1650; the owner raised it for the 4090. The earlier experiments in *History* used 100, so their numbers aren't directly comparable with the grid's.
 - **One extra control model per rig:** 683 ms at 96 kHz, trained only on the plain v3 part. It proves the extended file helps; if it doesn't, don't recommend the extended file.
 - **CPU timing with the real plugin engine** ([NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), C++), not PyTorch. The owner approved cloning and building it; on Ubuntu it only needs `build-essential` and `cmake`.
 - **One extended capture file** (one reamp), not two.
@@ -116,7 +116,7 @@ Decisions the owner already made:
 Everything else comes from `nam_full_configs/models/wavenet_96k_large.json`:
 - `head_scale` 0.02;
 - loss MSE + MRSTFT 5e-4, `val_loss` esr;
-- lr 0.004, ExponentialLR gamma `0.01 ** (1 / 100)`.
+- lr 0.004, ExponentialLR gamma `0.01 ** (1 / 200)` (about 0.97724), so the learning rate decays to 1% over the 200 epochs.
 
 `ny` is 8192 × rate / 48 kHz, and `nam-hires prepare` writes it.
 
@@ -183,7 +183,7 @@ Limits:
 | 96 kHz         | 19.4  | 40.6   | 69.6   |
 | 192 kHz        | 41.5  | 87.4   | 150.2  |
 
-The extended file gives about 2,100 training segments per epoch at every rate. That makes about 33 h per rig there for 100 epochs. A 4090 should be many times faster, but re-measure before planning, in the style of `experiments/bench_gpu.py`.
+The extended file gives about 2,100 training segments per epoch at every rate. On the GTX 1650 that would be about 66 h per rig for 200 epochs. A 4090 should be many times faster, but re-measure before planning, in the style of `experiments/bench_gpu.py`, and tell the owner the expected total before starting.
 
 Validation is one datum (the whole 36.5 s). Its forward pass needs 5.8 GB at 683 ms / 192 kHz and 2.9 GB at 683 ms / 96 kHz.
 

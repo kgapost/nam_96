@@ -102,7 +102,7 @@ Decisions the owner already made:
 - **Two simulated rigs, a full grid each.** `amp` is the amp with compressor and sag, DI out. `rig_room` is the same amp into a 4x12 cab, recorded with a close mic and a room mic.
 - **200 epochs per model**, with the same recipe for all, including the control models. This was first planned as 100 for the GTX 1650; the owner raised it for the 4090. The earlier experiments in *History* used 100, so their numbers aren't directly comparable with the grid's.
 - **One extra control model per rig:** 683 ms at 96 kHz, trained only on the plain v3 part. It proves the extended file helps; if it doesn't, don't recommend the extended file.
-- **CPU timing with the real plugin engine** ([NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), C++), not PyTorch. The owner approved cloning and building it; on Ubuntu it only needs `build-essential` and `cmake`.
+
 - **One extended capture file** (one reamp), not two.
 
 **Model configs.** All are Large 24/12 with Tanh and kernel 3, and both layer arrays use dilations 1, 2, 4, ... up to:

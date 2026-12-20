@@ -22,6 +22,7 @@ import json as _json
 from typing import Callable as _Callable
 from typing import Dict as _Dict
 from typing import List as _List
+from typing import Optional as _Optional
 from typing import Sequence as _Sequence
 from typing import Tuple as _Tuple
 
@@ -47,17 +48,26 @@ def _bin_centered_frequency(f0: float, rate: float, n_fft: int) -> _Tuple:
 
 
 def asr_db(
-    y: _np.ndarray, k: int, n_fft: int, exclude_bins_below: int = 3
+    y: _np.ndarray,
+    k: int,
+    n_fft: int,
+    exclude_bins_below: int = 3,
+    exclude_bins_above: _Optional[int] = None,
 ) -> _Dict[str, float]:
     """
     :param y: The last `n_fft` samples of the response to a tone at bin `k`
     :param exclude_bins_below: Ignore bins below this (DC and drift)
+    :param exclude_bins_above: Ignore bins above this (e.g. above 20 kHz, which
+        no one hears). `None` counts every bin up to Nyquist.
     """
     assert len(y) == n_fft
     power = _np.abs(_np.fft.rfft(y)) ** 2
     harmonic = _np.zeros_like(power, dtype=bool)
     harmonic[k::k] = True
-    valid = _np.arange(len(power)) >= exclude_bins_below
+    bins = _np.arange(len(power))
+    valid = bins >= exclude_bins_below
+    if exclude_bins_above is not None:
+        valid &= bins <= exclude_bins_above
     p_harm = power[harmonic & valid].sum()
     p_alias = power[~harmonic & valid].sum()
     return {
@@ -73,13 +83,24 @@ def measure(
     fundamentals: _Sequence[float] = DEFAULT_FUNDAMENTALS,
     amplitudes: _Sequence[float] = DEFAULT_AMPLITUDES,
     n_fft: int = _N_FFT,
+    settle_seconds: float = _SETTLE_SECONDS,
+    max_frequency: _Optional[float] = None,
 ) -> _Dict:
     """
     :param process: Maps a 1D input at `model_rate` to the same-length output.
+    :param settle_seconds: How long the tone plays before the analyzed segment
+        starts. Must exceed the model's receptive field, or the segment still
+        contains the tone's onset and everything looks like aliasing.
+        `measure_nam_file` sets this from the model.
+    :param max_frequency: Count only aliases and harmonics up to this frequency
+        (Hz), e.g. 20 kHz. `None` counts everything up to the host's Nyquist.
     :return: dict with per-tone results and summary statistics.
     """
     results: _List[_Dict] = []
-    n_model = int(_np.ceil((_SETTLE_SECONDS + 1.2 * n_fft / host_rate) * model_rate))
+    exclude_bins_above = (
+        None if max_frequency is None else int(max_frequency * n_fft / host_rate)
+    )
+    n_model = int(_np.ceil((settle_seconds + 1.2 * n_fft / host_rate) * model_rate))
     t = _np.arange(n_model) / model_rate
     for amplitude in amplitudes:
         for f0 in fundamentals:
@@ -91,12 +112,14 @@ def measure(
             # Stay clear of the resampler's edge at the end
             end = len(y) - int(0.1 * n_fft)
             segment = y[end - n_fft : end]
-            r = asr_db(segment, k, n_fft)
+            r = asr_db(segment, k, n_fft, exclude_bins_above=exclude_bins_above)
             results.append({"f0": f, "amplitude": amplitude, **r})
     asrs = _np.array([r["asr_db"] for r in results])
     return {
         "model_rate": model_rate,
         "host_rate": host_rate,
+        "settle_seconds": float(settle_seconds),
+        "max_frequency": None if max_frequency is None else float(max_frequency),
         "mean_asr_db": float(asrs.mean()),
         "max_asr_db": float(asrs.max()),
         "tones": results,
@@ -115,14 +138,25 @@ def process_for_nam_model(model) -> _Callable[[_np.ndarray], _np.ndarray]:
     return process
 
 
-def measure_nam_file(
-    path, host_rate: float = 48_000.0, **kwargs
-) -> _Dict:
+def settle_seconds_for(model, model_rate: float, margin_seconds: float = 0.1) -> float:
+    """
+    Long enough that the analyzed segment holds no part of the tone's onset: the
+    model's receptive field plus a margin, and never less than the old default.
+    """
+    try:
+        receptive_field = int(model.receptive_field)
+    except (AttributeError, NotImplementedError):
+        return _SETTLE_SECONDS
+    return max(_SETTLE_SECONDS, receptive_field / model_rate + margin_seconds)
+
+
+def measure_nam_file(path, host_rate: float = 48_000.0, **kwargs) -> _Dict:
     from ..models._from_nam import init_from_nam as _init_from_nam
 
     with open(path, "r") as fp:
         model = _init_from_nam(_json.load(fp))
     model_rate = model.sample_rate or 48_000.0
+    kwargs.setdefault("settle_seconds", settle_seconds_for(model, model_rate))
     return measure(
         process_for_nam_model(model), model_rate, host_rate=host_rate, **kwargs
     )

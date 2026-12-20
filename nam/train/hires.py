@@ -445,6 +445,97 @@ def prepare(
     return data_config
 
 
+def _refuse_head_with_memory(head, where: str):
+    """
+    A head convolution wider than one sample reads neighbouring samples, which
+    are a different distance apart once the rate changes, so it cannot be
+    converted by scaling dilations.
+    """
+    if head is None:
+        return
+    if isinstance(head, dict):
+        kernel_sizes = head.get("kernel_sizes")
+        if kernel_sizes is not None and any(int(k) != 1 for k in kernel_sizes):
+            raise HiResError(
+                f"{where}: head kernel sizes {kernel_sizes} are not all 1; "
+                "this model can't be converted."
+            )
+        if int(head.get("kernel_size", 1)) != 1:
+            raise HiResError(
+                f"{where}: head kernel_size {head['kernel_size']} is not 1; "
+                "this model can't be converted."
+            )
+        _refuse_head_with_memory(head.get("head"), where)
+
+
+def convert_config(config: dict, factor: int) -> dict:
+    """
+    The `config` of a .nam file, with every dilation multiplied by `factor`.
+
+    Each dilated convolution then looks at the same instants in time as before,
+    so a model trained at 48 kHz computes the same thing at 48 kHz x factor,
+    while its activations run on the finer grid and alias less.
+
+    Raises HiResError for models where that equivalence doesn't hold.
+    """
+    config = _json.loads(_json.dumps(config))  # deep copy
+    if "condition_dsp" in config and config["condition_dsp"] is not None:
+        raise HiResError(
+            "This model has a condition_dsp sub-model; conversion is not supported."
+        )
+    layers = config.get("layers")
+    if not layers:
+        raise HiResError("No WaveNet layer arrays found in the model config.")
+    _refuse_head_with_memory(config.get("head"), "model head")
+    for i, layer in enumerate(layers):
+        dilations = layer.get("dilations")
+        if not dilations:
+            raise HiResError(f"Layer array {i} has no dilations.")
+        layer["dilations"] = [int(d) * factor for d in dilations]
+        _refuse_head_with_memory(layer.get("head"), f"layer array {i}")
+    return config
+
+
+def convert(
+    source: _PathLike,
+    destination: _PathLike,
+    factor: int = 2,
+    force: bool = False,
+) -> dict:
+    """
+    Convert a .nam model to run natively at `factor` times its sample rate.
+
+    The weights are unchanged. Only the dilations and the stated sample rate
+    change, so the model computes the same thing on the audible band and its
+    nonlinearities stop folding harmonics back into it.
+
+    :return: the converted .nam contents.
+    """
+    if int(factor) != factor or factor < 1:
+        raise HiResError(f"Factor must be a positive integer, got {factor}.")
+    factor = int(factor)
+    source, destination = _Path(source), _Path(destination)
+    if destination.exists() and not force:
+        raise HiResError(f"{destination} exists; pass --force to overwrite.")
+    with open(source, "r") as fp:
+        model = _json.load(fp)
+    architecture = model.get("architecture")
+    if architecture != "WaveNet":
+        raise HiResError(
+            f"Only WaveNet models can be converted, this one is {architecture!r}."
+        )
+    source_rate = model.get("sample_rate") or float(STANDARD_SAMPLE_RATE)
+    model["config"] = convert_config(model["config"], factor)
+    model["sample_rate"] = float(source_rate) * factor
+    with open(destination, "w") as fp:
+        _json.dump(model, fp)
+    print(
+        f"Wrote {destination}: {source_rate:.0f} Hz -> "
+        f"{model['sample_rate']:.0f} Hz (dilations x{factor})"
+    )
+    return model
+
+
 def main(argv=None):
     parser = _ArgumentParser(
         prog="nam-hires",
@@ -485,6 +576,23 @@ def main(argv=None):
         "--no-normalize", action="store_true", help="Don't normalize the target level"
     )
 
+    p_convert = sub.add_parser(
+        "convert",
+        help="Convert a .nam model to run natively at an integer multiple of its "
+        "sample rate (same weights, dilations scaled)",
+    )
+    p_convert.add_argument("source", help="Input .nam file")
+    p_convert.add_argument("destination", help="Output .nam file")
+    p_convert.add_argument(
+        "--factor",
+        type=int,
+        default=2,
+        help="Rate multiplier, e.g. 2 for 48 -> 96 kHz, 4 for 48 -> 192 kHz",
+    )
+    p_convert.add_argument(
+        "--force", action="store_true", help="Overwrite the destination"
+    )
+
     p_alias = sub.add_parser(
         "aliasing",
         help="Measure the aliasing-to-signal ratio (ASR) of .nam files with pure tones",
@@ -495,6 +603,19 @@ def main(argv=None):
         type=float,
         default=48_000.0,
         help="Rate the model is heard at (the plugin resamples to/from the model rate)",
+    )
+    p_alias.add_argument(
+        "--max-frequency",
+        type=float,
+        default=None,
+        help="Count only harmonics and aliases up to this frequency (Hz), e.g. 20000",
+    )
+    p_alias.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=None,
+        help="Tone length before the analyzed segment. Default: the model's "
+        "receptive field plus 0.1 s",
     )
     p_alias.add_argument("--json", default=None, help="Also write results to JSON")
 
@@ -518,12 +639,21 @@ def main(argv=None):
                 ignore_checks=args.ignore_checks,
                 normalize_dbfs=None if args.no_normalize else -18.0,
             )
+        elif args.command == "convert":
+            convert(
+                args.source, args.destination, factor=args.factor, force=args.force
+            )
         elif args.command == "aliasing":
             from . import aliasing as _aliasing
 
             all_results = {}
+            kwargs = {"max_frequency": args.max_frequency}
+            if args.settle_seconds is not None:
+                kwargs["settle_seconds"] = args.settle_seconds
             for path in args.models:
-                result = _aliasing.measure_nam_file(path, host_rate=args.host_rate)
+                result = _aliasing.measure_nam_file(
+                    path, host_rate=args.host_rate, **kwargs
+                )
                 print(_aliasing.format_report(result, name=str(path)))
                 all_results[str(path)] = result
             if args.json is not None:

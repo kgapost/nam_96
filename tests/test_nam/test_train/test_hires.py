@@ -290,6 +290,180 @@ class TestAliasing(object):
         at_96k = aliasing.measure(clipper, 96_000, **kwargs)
         assert at_96k["mean_asr_db"] < at_48k["mean_asr_db"] - 6.0
 
+    def test_settle_time_covers_a_long_receptive_field(self):
+        """
+        A linear system with a 683 ms memory doesn't alias, but the tone's onset
+        does land in the analyzed segment if the settle time is too short. A
+        settle time longer than the memory reports it as clean.
+        """
+        rate = 96_000
+        receptive_field = round(0.683 * rate)
+        kwargs = dict(fundamentals=(440.0,), amplitudes=(0.3,))
+
+        def slow_linear(x):
+            # Still linear, but it takes `receptive_field` samples to settle.
+            kernel = np.exp(-4.0 * np.arange(receptive_field) / receptive_field)
+            kernel /= kernel.sum()
+            return np.convolve(x, kernel)[: len(x)]
+
+        too_short = aliasing.measure(slow_linear, rate, settle_seconds=0.5, **kwargs)
+        long_enough = aliasing.measure(
+            slow_linear, rate, settle_seconds=0.683 + 0.1, **kwargs
+        )
+        assert too_short["max_asr_db"] > -40.0
+        assert long_enough["max_asr_db"] < -100.0
+
+    def test_settle_seconds_for_uses_the_receptive_field(self):
+        class _Model:
+            receptive_field = 65_533
+
+        assert aliasing.settle_seconds_for(_Model(), 96_000.0) == pytest.approx(
+            65_533 / 96_000.0 + 0.1
+        )
+        # Never shorter than the old fixed default
+        assert aliasing.settle_seconds_for(_Model(), 192_000.0) == pytest.approx(0.5)
+
+    def test_max_frequency_ignores_aliases_no_one_hears(self):
+        """
+        An alias placed above `max_frequency` is counted without the option and
+        ignored with it.
+        """
+        rate = 48_000
+        n_fft = 1 << 15
+        k, f0 = aliasing._bin_centered_frequency(1_000.0, rate, n_fft)
+        k_hi = int(23_000 * n_fft / rate)
+        t = np.arange(n_fft) / rate
+        y = np.sin(2.0 * np.pi * k * rate / n_fft * t) + 0.01 * np.sin(
+            2.0 * np.pi * k_hi * rate / n_fft * t
+        )
+        counted = aliasing.asr_db(y, k, n_fft)
+        ignored = aliasing.asr_db(
+            y, k, n_fft, exclude_bins_above=int(20_000 * n_fft / rate)
+        )
+        assert counted["asr_db"] > -45.0
+        assert ignored["asr_db"] < -100.0
+
+
+class TestConvert(object):
+    @staticmethod
+    def _export_wavenet(tmp_path, channels=4, num_layers=4, head=None):
+        from nam.models.factory import init as init_model
+
+        dilations = [2**i for i in range(num_layers)]
+        half = channels // 2
+        config = {
+            "layers_configs": [
+                {
+                    "condition_size": 1,
+                    "input_size": 1,
+                    "channels": channels,
+                    "head": {"out_channels": half, "kernel_size": 1, "bias": False},
+                    "kernel_size": 3,
+                    "dilations": dilations,
+                    "activation": "Tanh",
+                },
+                {
+                    "condition_size": 1,
+                    "input_size": channels,
+                    "channels": half,
+                    "head": {"out_channels": 1, "kernel_size": 1, "bias": True},
+                    "kernel_size": 3,
+                    "dilations": dilations,
+                    "activation": "Tanh",
+                },
+            ],
+            "head_scale": 0.02,
+        }
+        net = init_model(name="WaveNet", kwargs={"config": config})
+        net.sample_rate = 48_000.0
+        # Random weights, so the test isn't passed by a near-zero model
+        with torch.no_grad():
+            for p in net.parameters():
+                p.copy_(0.3 * torch.randn_like(p))
+        net.export(tmp_path, basename="model")
+        return tmp_path / "model.nam"
+
+    @staticmethod
+    def _load(path):
+        from nam.models._from_nam import init_from_nam
+
+        with open(path, "r") as fp:
+            model = init_from_nam(json.load(fp))
+        model.eval()
+        return model
+
+    def test_converted_model_matches_on_every_other_sample(self, tmp_path):
+        """
+        With all dilations doubled, output sample 2m depends only on the even
+        input samples, so the converted model reproduces the 48 kHz model
+        exactly on those samples, whatever the odd samples hold.
+        """
+        torch.manual_seed(0)
+        source = self._export_wavenet(tmp_path)
+        destination = tmp_path / "model_96k.nam"
+        hires.convert(source, destination, factor=2)
+
+        model48 = self._load(source)
+        model96 = self._load(destination)
+        assert model96.sample_rate == 96_000.0
+        assert model96.receptive_field == 2 * model48.receptive_field - 1
+
+        n_out = 64
+        x48 = 0.5 * torch.randn(n_out + model48.receptive_field - 1)
+        x96 = 0.5 * torch.randn(2 * len(x48))  # odd samples: unrelated noise
+        x96[::2] = x48
+        with torch.no_grad():
+            y48 = model48(x48, pad_start=False)
+            y96 = model96(x96, pad_start=False)
+        assert len(y48) == n_out
+        assert len(y96) == 2 * n_out
+        assert torch.allclose(y96[::2], y48, atol=1e-6)
+
+    def test_factor_four(self, tmp_path):
+        torch.manual_seed(0)
+        source = self._export_wavenet(tmp_path)
+        destination = tmp_path / "model_192k.nam"
+        converted = hires.convert(source, destination, factor=4)
+        assert converted["sample_rate"] == 192_000.0
+        for layer in converted["config"]["layers"]:
+            assert layer["dilations"] == [4, 8, 16, 32]
+
+    def test_refuses_to_overwrite(self, tmp_path):
+        source = self._export_wavenet(tmp_path)
+        destination = tmp_path / "model_96k.nam"
+        hires.convert(source, destination, factor=2)
+        with pytest.raises(hires.HiResError):
+            hires.convert(source, destination, factor=2)
+        hires.convert(source, destination, factor=2, force=True)
+
+    def test_refuses_bad_factor(self, tmp_path):
+        source = self._export_wavenet(tmp_path)
+        with pytest.raises(hires.HiResError):
+            hires.convert(source, destination=tmp_path / "out.nam", factor=0)
+
+    def test_refuses_other_architectures(self, tmp_path):
+        path = tmp_path / "lstm.nam"
+        with open(path, "w") as fp:
+            json.dump({"architecture": "LSTM", "config": {}}, fp)
+        with pytest.raises(hires.HiResError):
+            hires.convert(path, tmp_path / "out.nam", factor=2)
+
+    def test_refuses_head_with_memory(self):
+        config = {
+            "layers": [{"dilations": [1, 2], "head": {"kernel_size": 3}}],
+            "head": None,
+        }
+        with pytest.raises(hires.HiResError):
+            hires.convert_config(config, 2)
+
+    def test_refuses_condition_dsp(self):
+        config = {
+            "layers": [{"dilations": [1, 2]}],
+            "condition_dsp": {"name": "WaveNet", "config": {}},
+        }
+        with pytest.raises(hires.HiResError):
+            hires.convert_config(config, 2)
+
 
 def test_nam_full_trains_and_exports_at_96k(tmp_path):
     """

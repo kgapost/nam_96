@@ -152,14 +152,18 @@ def make_input(
     destination_path: _PathLike,
     rate: int = DEFAULT_HIRES_SAMPLE_RATE,
     force: bool = False,
+    extended: bool = False,
 ) -> _Path:
     """
     Make a hi-res reamp file from the standard 48 kHz NAM input file (v3).
 
     :param source_path: The standard NAM v3 input file (input.wav / v3_0_0.wav)
     :param destination_path: Where to write the hi-res file (24-bit PCM WAV)
-    :param rate: Target sample rate; an integer multiple of 48 kHz.
+    :param rate: Target sample rate; an integer multiple of 48 kHz (48 kHz itself
+        is allowed, e.g. for an extended file at 48 kHz).
     :param force: Allow input files that aren't recognized as NAM v3.
+    :param extended: Insert extra material for gear with long memory (see
+        `nam.train.extended`). About 6.8 minutes instead of 3.2.
     :return: Path to the written file
     """
     destination_path = _Path(destination_path)
@@ -181,8 +185,28 @@ def make_input(
         if not force:
             raise HiResError(msg + " Use --force to convert it anyway.")
         print("WARNING: " + msg)
-    print(f"Upsampling {len(x) / info.rate:.2f} s from {info.rate} Hz to {rate} Hz...")
-    y = upsample_preserving_silence(x, factor)
+    layout = None
+    if extended:
+        from . import extended as _extended
+
+        x, ext_train_start, ext_validation_start = _extended.build(x)
+        layout = {
+            "name": "v3+extension",
+            "extension_version": _extended.VERSION,
+            "extension_train_start_seconds": ext_train_start / STANDARD_SAMPLE_RATE,
+            "extension_validation_start_seconds": ext_validation_start
+            / STANDARD_SAMPLE_RATE,
+            "length_seconds": len(x) / STANDARD_SAMPLE_RATE,
+        }
+        print(
+            f"Extended: {len(x) / STANDARD_SAMPLE_RATE:.1f} s, validation from "
+            f"{layout['extension_validation_start_seconds']:.2f} s to the end"
+        )
+    if factor > 1:
+        print(f"Upsampling {len(x) / info.rate:.2f} s from {info.rate} Hz to {rate} Hz...")
+        y = upsample_preserving_silence(x, factor)
+    else:
+        y = x.astype(_np.float64)
     print(f"Peak: {_np.abs(x).max():.4f} (48 kHz) -> {_np.abs(y).max():.4f} ({rate} Hz)")
     _write_wav_24bit(y, destination_path, rate)
     sidecar = {
@@ -200,6 +224,8 @@ def make_input(
             "stopband_attenuation_db": _STOPBAND_ATTENUATION_DB,
         },
     }
+    if layout is not None:
+        sidecar["layout"] = layout
     with open(_sidecar_path(destination_path), "w") as fp:
         _json.dump(sidecar, fp, indent=4)
     print(f"Wrote {destination_path} (24-bit, {rate} Hz)")
@@ -209,19 +235,33 @@ def make_input(
     return destination_path
 
 
+def _read_layout(input_path: _PathLike) -> _Optional[dict]:
+    """
+    The extended layout from the input's sidecar, or None for the plain v3 layout.
+    """
+    sidecar_path = _sidecar_path(input_path)
+    if not sidecar_path.exists():
+        return None
+    with open(sidecar_path, "r") as fp:
+        return _json.load(fp).get("layout")
+
+
 def _check_v3_layout(x: _np.ndarray, info: "_core._DataInfo", input_path: _PathLike):
     """
-    Check that a hi-res input has the v3 layout: digital silence before the train
-    start and before the second validation segment, and the two blips.
+    Check that a hi-res input has the v3 layout (or v3 + extension): digital
+    silence before the train start and before each validation segment, and the
+    two blips.
 
     :return: list of problems (empty if OK)
     """
     problems = []
     rate = int(info.rate)
     sidecar_path = _sidecar_path(input_path)
+    layout = None
     if sidecar_path.exists():
         with open(sidecar_path, "r") as fp:
             sidecar = _json.load(fp)
+        layout = sidecar.get("layout")
         source_version = sidecar.get("source_version") or ""
         if not source_version.startswith("3."):
             problems.append(f"Sidecar says source version is {source_version!r}")
@@ -230,10 +270,18 @@ def _check_v3_layout(x: _np.ndarray, info: "_core._DataInfo", input_path: _PathL
                 f"Sidecar sample rate {sidecar.get('sample_rate')} != file rate {rate}"
             )
     pre_silence = int(0.4 * rate)
-    for name, start in (
+    starts = [
         ("train start", info.train_start),
         ("validation start", len(x) + info.validation_start),
-    ):
+    ]
+    if layout is not None:
+        starts.append(
+            (
+                "extension's validation start",
+                int(round(layout["extension_validation_start_seconds"] * rate)),
+            )
+        )
+    for name, start in starts:
         if _np.any(x[start - pre_silence : start] != 0.0):
             problems.append(f"Input isn't silent in the 0.4 s before the {name}")
     half_window = 10 * (rate // STANDARD_SAMPLE_RATE)
@@ -241,7 +289,10 @@ def _check_v3_layout(x: _np.ndarray, info: "_core._DataInfo", input_path: _PathL
         window = _np.abs(x[loc - half_window : loc + half_window + 1])
         if window.max() < 0.5:
             problems.append(f"No blip found near sample {loc}")
-    expected_length = 9_120_000 * (rate // STANDARD_SAMPLE_RATE)
+    if layout is None:
+        expected_length = 9_120_000 * (rate // STANDARD_SAMPLE_RATE)
+    else:
+        expected_length = int(round(layout["length_seconds"] * rate))
     if len(x) != expected_length:
         problems.append(f"Input has {len(x)} samples; expected {expected_length}")
     return problems
@@ -343,20 +394,32 @@ def prepare(
         print("Checks passed.")
 
     ny = _NY_48K * factor if ny is None else ny
+    layout = _read_layout(input_path)
+    if layout is None:
+        validation_start = data_info.validation_start / rate
+        notes = [f"Written by `nam-hires prepare` for a {rate} Hz NAM v3 reamp."]
+    else:
+        # The extension's validation part runs straight into the v3 final clip.
+        validation_start = layout["extension_validation_start_seconds"]
+        notes = [
+            f"Written by `nam-hires prepare` for a {rate} Hz extended NAM v3 reamp.",
+            f"Validation is the extension's validation part plus the v3 final clip "
+            f"({validation_start:.3f} s to the end).",
+        ]
     data_config = {
-        "_notes": [
-            f"Written by `nam-hires prepare` for a {rate} Hz NAM v3 reamp.",
+        "_notes": notes
+        + [
             "Training starts after the first validation segment (at 10 s) so the "
             "validation audio is never trained on.",
             f"delay is in samples at {rate} Hz.",
         ],
         "train": {
             "start_seconds": data_info.train_start / rate,
-            "stop_seconds": data_info.validation_start / rate,
+            "stop_seconds": validation_start,
             "ny": ny,
         },
         "validation": {
-            "start_seconds": data_info.validation_start / rate,
+            "start_seconds": validation_start,
             "stop_seconds": None,
             "ny": None,
         },
@@ -398,6 +461,11 @@ def main(argv=None):
     p_make.add_argument(
         "--force", action="store_true", help="Convert even if not the v3 file"
     )
+    p_make.add_argument(
+        "--extended",
+        action="store_true",
+        help="Add material for gear with long memory (compressors, sag, room mics)",
+    )
 
     p_prep = sub.add_parser(
         "prepare", help="Check a hi-res reamp and write a nam-full data config"
@@ -433,7 +501,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "make-input":
-            make_input(args.source, args.destination, rate=args.rate, force=args.force)
+            make_input(
+                args.source,
+                args.destination,
+                rate=args.rate,
+                force=args.force,
+                extended=args.extended,
+            )
         elif args.command == "prepare":
             prepare(
                 args.input,

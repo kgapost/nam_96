@@ -112,27 +112,48 @@ class TestMakeInput(object):
             hires.make_input(src, tmp_path / "out.wav", rate=88_200, force=True)
 
 
-def _write_synthetic_v3_pair(tmp_path: Path, latency: int, factor: int = 2):
+def _synthetic_v3(factor: int = 2, lowpass_hz=None) -> np.ndarray:
     """
-    A 96 kHz file with the NAM v3 layout (validation, silence, blips, training
-    noise, silence, validation repeat), and the response of a memoryless
-    "gear" with the given latency.
+    A file with the NAM v3 layout (validation, silence, blips, training noise,
+    silence, validation repeat) at 48 kHz * factor.
+
+    :param lowpass_hz: Band-limit the noise, like real guitar DI (white noise up
+        to 24 kHz overshoots when upsampled).
     """
     info = core._V3_DATA_INFO.scaled(factor)
     rate = int(info.rate)
     n = 9_120_000 * factor
     rng = np.random.default_rng(0)
+
+    def noise(length):
+        z = rng.standard_normal(length)
+        if lowpass_hz is not None:
+            from scipy.signal import butter, sosfilt
+
+            z = sosfilt(butter(8, lowpass_hz, fs=rate, output="sos"), z)
+            z /= np.std(z)
+        return 0.15 * z
+
     x = np.zeros(n)
-    validation = 0.15 * rng.standard_normal(info.t_validate)
+    validation = noise(info.t_validate)
+    validation[: rate // 2] = 0.0  # Like the real file, it starts with silence
     x[: info.t_validate] = validation
     x[n - info.t_validate :] = validation
     for loc in info.blip_locations[0]:
         x[loc : loc + factor] = 0.99
     train_noise_start = 12 * rate
     train_noise_stop = n - info.t_validate - rate // 2
-    x[train_noise_start:train_noise_stop] = 0.15 * rng.standard_normal(
-        train_noise_stop - train_noise_start
-    )
+    x[train_noise_start:train_noise_stop] = noise(train_noise_stop - train_noise_start)
+    return x
+
+
+def _write_synthetic_v3_pair(tmp_path: Path, latency: int, factor: int = 2):
+    """
+    A 96 kHz synthetic v3 file, and the response of a memoryless "gear" with the
+    given latency.
+    """
+    x = _synthetic_v3(factor)
+    n, rate = len(x), 48_000 * factor
     y = np.zeros(n + rate // 5)  # Output a bit longer than the input (allowed)
     y[latency : latency + n] = 0.5 * np.tanh(2.0 * x)
     x_path, y_path = tmp_path / "input_96k.wav", tmp_path / "output_96k.wav"
@@ -191,6 +212,61 @@ class TestPrepare(object):
         np_to_wav(np.zeros(4_800), b, rate=48_000)
         with pytest.raises(hires.HiResError):
             hires.prepare(a, b, tmp_path / "d.json")
+
+
+class TestExtended(object):
+    """The extended input: v3 plus material for gear with long memory."""
+
+    def test_build_layout(self):
+        from nam.train import extended
+
+        v3 = _synthetic_v3(factor=1)
+        x, train_start, validation_start = extended.build(v3)
+        split = len(v3) - 9 * 48_000
+        assert train_start == split
+        assert np.array_equal(x[:split], v3[:split])
+        assert np.array_equal(x[-9 * 48_000 :], v3[-9 * 48_000 :])
+        assert np.abs(x[split : len(x) - 9 * 48_000]).max() <= 10 ** (-1 / 20) + 1e-9
+        # Silence before the extension's validation part
+        assert np.all(x[validation_start - 38_400 : validation_start] == 0.0)
+        # Deterministic
+        assert np.array_equal(x, extended.build(v3)[0])
+
+    def test_make_input_and_prepare(self, tmp_path):
+        src, x_path = tmp_path / "v3.wav", tmp_path / "input_96k.wav"
+        np_to_wav(_synthetic_v3(factor=1, lowpass_hz=8_000), src, rate=48_000)
+        # The synthetic file isn't the real v3 file; pretend it is.
+        hires.make_input(src, x_path, rate=96_000, force=True, extended=True)
+        sidecar_path = hires._sidecar_path(x_path)
+        with open(sidecar_path) as fp:
+            sidecar = json.load(fp)
+        sidecar["source_version"] = "3.0.0"
+        with open(sidecar_path, "w") as fp:
+            json.dump(sidecar, fp)
+        layout = sidecar["layout"]
+
+        latency = 300
+        x = wav_to_np(x_path)
+        y = np.zeros(len(x) + 9_600)
+        y[latency : latency + len(x)] = 0.5 * np.tanh(2.0 * x)
+        y_path = tmp_path / "output_96k.wav"
+        np_to_wav(y, y_path, rate=96_000)
+
+        config_path = tmp_path / "data.json"
+        config = hires.prepare(x_path, y_path, config_path)
+        validation_start = layout["extension_validation_start_seconds"]
+        assert config["train"]["start_seconds"] == pytest.approx(10.0)
+        assert config["train"]["stop_seconds"] == pytest.approx(validation_start)
+        assert config["validation"]["start_seconds"] == pytest.approx(validation_start)
+
+        from nam.data import Split, init_dataset
+
+        with open(config_path) as fp:
+            data_config = json.load(fp)
+        data_config["common"]["nx"] = 8189
+        validation = init_dataset(data_config, Split.VALIDATION)
+        expected = len(x) - round(validation_start * 96_000) - config["common"]["delay"]
+        assert len(validation.x) == expected
 
 
 class TestAliasing(object):

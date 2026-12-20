@@ -53,6 +53,62 @@ Get `input.wav` (the NAM v3 input) [here](https://drive.google.com/file/d/1KbaS4
 Reproduce the results with `python experiments/run_ab.py --v3-input input.wav` and `python experiments/run_memory.py --v3-input input.wav --parallel`.
 More detail: [docs/source/tutorials/hires.rst](docs/source/tutorials/hires.rst).
 
+## Training time
+
+How long one model of your own gear takes, with the standard v3 capture (3:10, about
+1,000 training segments per epoch at every rate, because `ny` scales with the rate),
+batch 16, full FP32, including about 20% for validation, checkpointing and data
+loading. Measure your own card with `python experiments/bench_approaches.py`.
+
+RTX 4090 (measured):
+
+| Approach                             | Window | 100 epochs | 800 epochs (`hq_96k`) |
+|--------------------------------------|--------|-----------:|----------------------:|
+| 48 kHz standard (16/8)               | 85 ms  | 5 min      | 41 min                |
+| 48 kHz large (24/12)                 | 85 ms  | 5 min      | 42 min                |
+| 48 kHz xl (32/16)                    | 85 ms  | 5 min      | 39 min                |
+| 48 kHz large, long window            | 341 ms | 5 min      | 42 min                |
+| 48 kHz large, long window            | 683 ms | 8 min      | 1.1 h                 |
+| 96 kHz standard                      | 85 ms  | 5 min      | 42 min                |
+| **96 kHz large** (recommended)       | 85 ms  | **5 min**  | **40 min**            |
+| 96 kHz xl                            | 85 ms  | 6 min      | 47 min                |
+| 96 kHz large, long window            | 341 ms | 11 min     | 1.5 h                 |
+| 96 kHz large, long window            | 683 ms | 21 min     | 2.7 h                 |
+| 192 kHz standard                     | 85 ms  | 7 min      | 52 min                |
+| 192 kHz large                        | 85 ms  | 11 min     | 1.5 h                 |
+| 192 kHz large, long window           | 341 ms | 26 min     | 3.5 h                 |
+| 192 kHz large, long window           | 683 ms | 47 min     | 6.2 h                 |
+| Convert a 48 kHz model (`nam-hires convert`) | any | seconds | -                 |
+
+GTX 1650 (the large rows measured, the standard and xl rows scaled from them, so
+±20%):
+
+| Approach                             | Window | 100 epochs | 800 epochs (`hq_96k`) |
+|--------------------------------------|--------|-----------:|----------------------:|
+| 48 kHz standard (16/8)               | 85 ms  | 12 min     | 1.6 h                 |
+| 48 kHz large (24/12)                 | 85 ms  | 18 min     | 2.4 h                 |
+| 48 kHz xl (32/16)                    | 85 ms  | 24 min     | 3.2 h                 |
+| 48 kHz large, long window            | 341 ms | 38 min     | 5.1 h                 |
+| 48 kHz large, long window            | 683 ms | 1.1 h      | 8.7 h                 |
+| 96 kHz standard                      | 85 ms  | 26 min     | 3.5 h                 |
+| **96 kHz large** (recommended)       | 85 ms  | **39 min** | **5.2 h**             |
+| 96 kHz xl                            | 85 ms  | 51 min     | 6.8 h                 |
+| 96 kHz large, long window            | 341 ms | 1.4 h      | 10.8 h                |
+| 96 kHz large, long window            | 683 ms | 2.3 h      | 18.6 h                |
+| 192 kHz standard                     | 85 ms  | 57 min     | 7.6 h                 |
+| 192 kHz large                        | 85 ms  | 1.4 h      | 11.1 h                |
+| 192 kHz large, long window           | 341 ms | 2.9 h      | 23.3 h                |
+| 192 kHz large, long window           | 683 ms | 5.0 h      | 40.1 h                |
+
+The extended capture file is 2.1x these times (about 2,100 segments per epoch), and
+epochs scale linearly.
+
+On the 4090 every model from 48 kHz standard to 96 kHz xl at an 85 ms window costs
+the same 2.5 ms per segment, within noise: they are too small to fill the card, so
+the time goes on kernel launches rather than arithmetic. Model size is effectively
+free there up to 96 kHz; only the long windows and 192 kHz cost real time. On the
+GTX 1650, size cost about what its parameter count suggests.
+
 Based on [sdatkinson/neural-amp-modeler](https://github.com/sdatkinson/neural-amp-modeler) (MIT, see [LICENSE](LICENSE)).
 
 ---

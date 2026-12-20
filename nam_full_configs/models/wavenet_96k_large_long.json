@@ -1,0 +1,87 @@
+{
+    "_notes": [
+        "Large WaveNet for 96 kHz data with a long window: 24/12 channels, Tanh.",
+        "Each layer array has 13 dilated layers (1..4096): receptive field 32765 samples = 341 ms at 96 kHz (vs 85 ms for wavenet_96k_large.json).",
+        "Use for gear with slow dynamics (power-supply sag, compressor release, transient designers). For gear without them it only costs CPU.",
+        "Plugin CPU: +18% vs wavenet_96k_large.json (about 6x a 48 kHz Standard model). No added latency.",
+        "Training: about 2.1x the time per epoch of wavenet_96k_large.json and about 2x the GPU memory (1.3 GB at batch_size 8; use batch_size 4 / accumulate_grad_batches 4 on a 4 GB GPU).",
+        "Tanh is kept on purpose: smooth activations alias less than kinked ones like (Leaky)ReLU (Sato & Smith, DAFx25).",
+        "Loss: MSE + MRSTFT (weight 5e-4) with ESR for picking the best checkpoint, as in NAM's default trainer. The MRSTFT windows are automatically doubled at 96 kHz (mrstft_scale_with_sample_rate).",
+        "lr_scheduler gamma 0.99426 decays the learning rate to 1% over 800 epochs (learning/hq_96k.json). If you change max_epochs, set gamma = 0.01 ** (1 / max_epochs)."
+    ],
+    "net": {
+        "name": "WaveNet",
+        "config": {
+            "layers_configs": [
+                {
+                    "condition_size": 1,
+                    "input_size": 1,
+                    "channels": 24,
+                    "head": {
+                        "out_channels": 12,
+                        "kernel_size": 1,
+                        "bias": false
+                    },
+                    "kernel_size": 3,
+                    "dilations": [
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        32,
+                        64,
+                        128,
+                        256,
+                        512,
+                        1024,
+                        2048,
+                        4096
+                    ],
+                    "activation": "Tanh"
+                },
+                {
+                    "condition_size": 1,
+                    "input_size": 24,
+                    "channels": 12,
+                    "head": {
+                        "out_channels": 1,
+                        "kernel_size": 1,
+                        "bias": true
+                    },
+                    "kernel_size": 3,
+                    "dilations": [
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        32,
+                        64,
+                        128,
+                        256,
+                        512,
+                        1024,
+                        2048,
+                        4096
+                    ],
+                    "activation": "Tanh"
+                }
+            ],
+            "head_scale": 0.02
+        }
+    },
+    "loss": {
+        "val_loss": "esr",
+        "mrstft_weight": 0.0005
+    },
+    "optimizer": {
+        "lr": 0.004
+    },
+    "lr_scheduler": {
+        "class": "ExponentialLR",
+        "kwargs": {
+            "gamma": 0.99426
+        }
+    }
+}

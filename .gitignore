@@ -142,3 +142,4 @@ tests/resources/*.reapeaks
 
 # nam_96 experiment work folder (audio, checkpoints)
 experiments/work/
+experiments/work_memory/

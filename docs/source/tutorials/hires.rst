@@ -138,3 +138,61 @@ To reproduce this (the simulation needs about 5 GB of RAM; training takes about
 .. code-block:: console
 
    $ python experiments/run_ab.py --v3-input input.wav
+
+Long memory (341 ms), an optional switch
+----------------------------------------
+
+The 85 ms window covers an amp's filters and the fast part of its dynamics.
+Some gear reacts over hundreds of ms: power-supply sag, a compressor's release,
+a transient designer's sustain. A model cannot know what happened before its
+window, so after a loud passage it recovers too early.
+
+``models/wavenet_96k_large_long.json`` is the switch for such gear. Each layer
+array has two more dilated layers (1..4096), so the window is 32765 samples =
+341 ms. Compared with ``wavenet_96k_large.json``:
+
+* plugin CPU is 18% higher (about 6x a 48 kHz Standard NAM), with no added
+  latency;
+* training takes about 2.1x as long per epoch and about 2x the GPU memory. On
+  a 4 GB GPU, use ``batch_size`` 4 with ``accumulate_grad_batches`` 4.
+
+For gear without slow dynamics there is nothing for the longer window to learn,
+so keep the 85 ms default there.
+
+**Test.** The virtual amp above got a compressor after the tone stack (attack
+5 ms, release 150 ms) and power-supply sag (attack 20 ms, recovery 250 ms).
+Large models with each window were trained on it with the same recipe (100
+epochs, one run each). The probe plays a loud chord for 0.4 s, then a quiet
+tone, and measures how much quieter the tone is than with no chord (gain
+reduction; mean of 3 tones x 2 chord levels):
+
+==================================  ==========  ==============  ===============
+                                    Gear        85 ms window    341 ms window
+==================================  ==========  ==============  ===============
+Validation ESR                                  0.0054          0.0030
+Gain reduction, 0-85 ms after       -5.6 dB     -2.3 dB (41%)   -4.8 dB (86%)
+Gain reduction, 85-341 ms after     -2.0 dB     0.0 dB (0%)     -0.6 dB (29%)
+Gain reduction, 341-1200 ms after   -0.1 dB     0.0 dB          0.0 dB
+==================================  ==========  ==============  ===============
+
+The plot is in ``experiments/results/memory_probe.png``, and all the numbers
+are in ``experiments/results/results_memory.json``.
+
+* The long window has 44% less validation error, and 1.7-4.1 dB less in every
+  frequency band.
+* Right after the chord, the 85 ms model sees less and less of the chord, and
+  it is back to full level by 85 ms. The 341 ms model follows most of the
+  gear's gain reduction.
+* After 85 ms the 85 ms model has forgotten the chord completely. The 341 ms
+  model still keeps part of it, but it is back to full level by about 250 ms,
+  while the gear takes about 600 ms. The slow tail is still a blurry copy, but
+  a closer one.
+* On the quiet tone long after the chord (341-1200 ms), the 341 ms model is
+  slightly less accurate (ESR 0.0040 vs 0.0029).
+
+To reproduce this (about 2 hours on a GTX 1650, with both models training at the
+same time):
+
+.. code-block:: console
+
+   $ python experiments/run_memory.py --v3-input input.wav --parallel

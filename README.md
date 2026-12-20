@@ -19,6 +19,22 @@ Simulated amp (run at 768 kHz, so alias-free), Large WaveNet (24/12 channels), s
 
 Same accuracy, 16-27 dB less aliasing on high notes. ASR is the aliasing-to-signal ratio for pure tones, heard at 48 kHz; lower is better.
 
+## Optional: long memory (341 ms)
+
+For gear that reacts over hundreds of ms (power-supply sag, compressor release, transient designers), `nam_full_configs/models/wavenet_96k_large_long.json` widens the window from 85 ms to 341 ms. Cost: +18% plugin CPU, about 2.1x training time, no added latency.
+
+Test: the simulated amp plus a compressor (150 ms release) and sag (250 ms recovery). Large models, 100 epochs, one run each. A loud chord, then a quiet tone: how much quieter is the tone than with no chord?
+
+|                                    | Gear    | 85 ms window | 341 ms window |
+|------------------------------------|--------:|-------------:|--------------:|
+| Validation ESR                     |         | 0.0054       | 0.0030        |
+| Gain reduction, 0-85 ms after      | -5.6 dB | -2.3 dB      | -4.8 dB       |
+| Gain reduction, 85-341 ms after    | -2.0 dB | 0.0 dB       | -0.6 dB       |
+
+![Gain recovery after a loud chord](experiments/results/memory_probe.png)
+
+The long window has 44% less error and follows the start of the release much better. It still recovers too early (about 250 ms vs 600 ms for the gear). For gear without slow dynamics, keep the 85 ms default.
+
 ## Use (Ubuntu)
 
 ```bash
@@ -34,7 +50,7 @@ nam-hires aliasing outputs/*/model.nam               # Optional: measure aliasin
 ```
 
 Get `input.wav` (the NAM v3 input) [here](https://drive.google.com/file/d/1KbaS4oXXNEuh2aCPLwKrPdf5KFOjda8G/view).
-Reproduce the results with `python experiments/run_ab.py --v3-input input.wav`.
+Reproduce the results with `python experiments/run_ab.py --v3-input input.wav` and `python experiments/run_memory.py --v3-input input.wav --parallel`.
 More detail: [docs/source/tutorials/hires.rst](docs/source/tutorials/hires.rst).
 
 Based on [sdatkinson/neural-amp-modeler](https://github.com/sdatkinson/neural-amp-modeler) (MIT, see [LICENSE](LICENSE)).

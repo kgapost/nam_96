@@ -137,6 +137,48 @@ nonlinearities run on the finer grid; CPU then costs what that rate's column say
 On Linux there is no official plugin; an [LV2 port](https://github.com/mikeoliphant/neural-amp-modeler-lv2)
 exists, untested here with hi-res models.
 
+## Which rate should I run?
+
+Say two models are equally accurate. Then one thing sets the quality: **the rate the
+model runs at inside. The rate your DAW runs at barely matters.**
+
+Here is why, in plain words. An amp distorts, and distortion makes new high sounds on
+top of the note you played. Some of them are too high for the rate to hold. Those do
+not just vanish: they fold back down and land on wrong notes. That is aliasing, and
+it sounds like grit or buzz that does not follow what you play. The higher the rate
+inside the model, the more room there is up top, so less folds back down.
+
+So the DAW rate does not change how much aliasing is made. It is made inside the
+model, at the model's rate. All the DAW rate decides is whether the plugin has to
+resample. Resampling costs a little quality, but far less than the aliasing it saves.
+
+Best first:
+
+| Place | DAW | Inside the model | What you get |
+|-------|-----|------------------|--------------|
+| 1 | 192 kHz | 192 kHz | Least aliasing. No resampling. Also by far the heaviest, for a gain over 2nd place you will most likely never hear. |
+| 1 | 96 kHz  | 192 kHz | The same low aliasing. The plugin resamples, which costs very little. |
+| 3 | 96 kHz  | 96 kHz  | **The one to use.** Clearly better than 5th place, cheap enough to play, nothing to think about. |
+| 3 | 48 kHz  | 96 kHz  | The same model, so the same low aliasing, then resampled down to 48 kHz. |
+| 5 | 48 kHz  | 48 kHz  | The most aliasing. This is plain NAM. |
+
+The two pairs really are ties, so they share a place. 1st and 2nd run the same model,
+and so do 3rd and 4th; all that separates each pair is the resampler, and it is far
+too quiet to matter either way. If you want to split them: matching the DAW to the
+model skips the resampler, while a 48 kHz DAW cuts off everything above 24 kHz on the
+way out, which throws away the part of the aliasing you could not hear anyway. That
+is tidier if a distorting plugin comes after the amp, because such a plugin can drag
+ultrasonic junk back down into hearing. Both effects are small.
+
+**The one real step is 48 kHz to 96 kHz inside the model**: 16 to 27 dB less aliasing,
+measured, at the top of this README. Going on to 192 kHz inside is a smaller step for
+double the CPU, and how much smaller is what the grid below is being run to find out.
+
+One caution for a 192 kHz DAW: these models were trained on captures made at 96 kHz,
+so they have never been shown anything above 48 kHz. Feeding them a signal that
+carries such content is a guess on their part. A guitar has almost nothing up there,
+so in practice this is a footnote, not a problem.
+
 ## Training time
 
 How long one model of your own gear takes, with the standard v3 capture (3:10, about

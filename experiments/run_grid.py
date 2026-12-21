@@ -48,10 +48,12 @@ import numpy as np
 import torch
 
 import bench_grid
+import evaluate_ab
 import run_ab
 import virtual_amp
 from nam.data import wav_to_np
-from nam.train import hires
+from nam.models.base import resample_audio
+from nam.train import aliasing, hires
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "nam_full_configs"
@@ -65,6 +67,20 @@ V3_TRAIN_SECONDS = 181.0
 SIMULATED_LATENCY = 0
 BATCH_SIZE = 16
 ACCUMULATE = 1
+
+# --- Evaluation settings ---
+# Every rate is scored over the same band, so the columns compare like with
+# like: a 192 kHz model is not rewarded for error it puts above hearing, nor
+# punished for detail a 48 kHz model never had the chance to get wrong.
+AUDIBLE_MAX_HZ = 20_000.0
+# Error energy over truth energy in each window after a loud event. The last
+# window runs past the longest receptive field (683 ms) on purpose: whatever
+# the gear still does there, no model in this grid can have learned it.
+MEMORY_WINDOWS_MS = ((0, 85), (85, 341), (341, 683), (683, 1_500))
+# Inference is chunked so a 192 kHz validation pass fits in GPU memory. The
+# model is causal, so a chunk only needs the receptive field before it.
+INFERENCE_CHUNK = 1 << 18
+PROBE_SILENCE_MS = 1_500
 
 
 def model_name(rig: str, window_ms: int, rate: int, v3_only: bool = False) -> str:
@@ -286,6 +302,311 @@ def step_convert(work: Path):
                 hires.convert(source, destination, factor=factor)
 
 
+# --- 4. evaluate ---
+
+
+def _device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _predict(model, x: torch.Tensor, device) -> np.ndarray:
+    """
+    Run a model over a long signal in chunks.
+
+    The model pads internally, so it returns one output sample per input
+    sample, and output n depends on inputs up to receptive_field - 1 before it.
+    A chunk that is to produce outputs [a, b) is therefore fed inputs
+    [a - (receptive_field - 1), b), and its first receptive_field - 1 outputs,
+    which only re-derive history already covered, are dropped.
+
+    The result is identical to one uncut call, including the warm-up at the
+    very start, where there is no history to give either way.
+    """
+    model = model.to(device)
+    receptive_field = model.receptive_field
+    pieces = []
+    with torch.no_grad():
+        for start in range(0, len(x), INFERENCE_CHUNK):
+            stop = min(start + INFERENCE_CHUNK, len(x))
+            lo = max(0, start - (receptive_field - 1))
+            out = model(x[lo:stop].to(device))
+            pieces.append(out[start - lo :].cpu().numpy().astype(np.float64))
+    model.to("cpu")
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return np.concatenate(pieces)
+
+
+def _band_limit(signal: np.ndarray, rate: int, max_hz: float = AUDIBLE_MAX_HZ):
+    """
+    Zero-phase brick wall. Measuring, not listening: the pre-ringing a brick
+    wall causes does not matter for an energy ratio, and an exact cut is the
+    same filter at every rate, which a filter with a transition band is not.
+    """
+    if max_hz >= 0.5 * rate:
+        return signal
+    spectrum = np.fft.rfft(signal)
+    spectrum[np.fft.rfftfreq(len(signal), 1 / rate) > max_hz] = 0.0
+    return np.fft.irfft(spectrum, n=len(signal))
+
+
+def _esr(pred: np.ndarray, target: np.ndarray) -> float:
+    return float(np.mean((pred - target) ** 2) / np.mean(target**2))
+
+
+def _energy_dbfs(signal: np.ndarray) -> float:
+    """RMS level in dB, full scale being 1.0."""
+    if len(signal) == 0:
+        return None
+    return float(10 * np.log10(float(np.mean(signal**2)) + 1e-300))
+
+
+def _fade(signal: np.ndarray, rate: int, ms: float = 2.0) -> np.ndarray:
+    n = max(1, int(ms * rate / 1000))
+    ramp = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, n))
+    out = signal.copy()
+    out[:n] *= ramp
+    out[-n:] *= ramp[::-1]
+    return out
+
+
+def probe_signals_48k():
+    """
+    Yields (description, signal at 48 kHz, index of the quiet part's start).
+
+    1 s of silence, a 0.4 s loud power chord, then 1.5 s of quiet tone. The
+    chord drives the compressor and the sag; how the quiet tone's level
+    recovers over the next 1.5 s is what the receptive field has to carry. The
+    no-chord case is the reference the others are measured against.
+    """
+    rate = 48_000
+    t = lambda n: np.arange(n) / rate  # noqa: E731
+    n_burst = int(0.4 * rate)
+    n_quiet = int(PROBE_SILENCE_MS * rate / 1000)
+    chord = sum(
+        np.sin(2 * np.pi * f * k * t(n_burst)) / k
+        for f in (82.41, 123.47, 164.81)
+        for k in range(1, 6)
+    )
+    chord /= np.abs(chord).max()
+    for tone_hz in (110.0, 440.0):
+        quiet = _fade(0.05 * np.sin(2 * np.pi * tone_hz * t(n_quiet)), rate)
+        # chord_level None is the reference: the same quiet tone with no chord
+        # before it. Comparing against it separates what a model fails to
+        # remember from what it simply cannot do with a quiet tone at all.
+        for chord_level in (None, 0.3, 0.6):
+            burst = (
+                np.zeros(n_burst)
+                if chord_level is None
+                else _fade(chord_level * chord, rate)
+            )
+            yield (
+                {"probe": "chord", "tone_hz": tone_hz, "chord_level": chord_level},
+                np.concatenate([np.zeros(rate), burst, quiet]),
+                rate,
+                rate + n_burst,
+            )
+
+
+def phrase_that_stops_48k(work: Path, seconds: float = 3.0):
+    """
+    A real phrase, cut from the validation part of the extended capture, that
+    stops dead into silence.
+
+    This is the probe a cab and a room need: after the playing stops the gear
+    keeps ringing, and only a model whose window reaches back far enough can
+    keep ringing with it. The phrase is real playing the model never trained
+    on; inventing a synthetic phrase would only add a confound, since the truth
+    comes from the same simulated gear either way.
+    """
+    config = run_ab._load(data_config_path(work, RIGS[0], 48_000))
+    start_seconds = config["validation"]["start_seconds"]
+    rate = 48_000
+    x48 = np.asarray(wav_to_np(input_path(work, 48_000)), dtype=np.float64)
+    # Take the loudest stretch of the validation part, so the phrase is real
+    # playing that stops. The validation part opens with a near-silent passage,
+    # and a probe cut from that would measure nothing.
+    n = int(seconds * rate)
+    first = int(start_seconds * rate)
+    hop = rate // 2
+    candidates = range(first, max(first + 1, len(x48) - n), hop)
+    start = max(candidates, key=lambda s: float(np.mean(x48[s : s + n] ** 2)))
+    phrase = x48[start : start + n].copy()
+    # The playing inside that stretch has gaps, and it does not necessarily run
+    # to the end. Cut at the last moment something is actually being played, so
+    # the silence that follows really is the phrase stopping.
+    frame = max(1, rate // 100)
+    frames = len(phrase) // frame
+    envelope = np.sqrt(
+        np.mean(phrase[: frames * frame].reshape(frames, frame) ** 2, axis=1)
+    )
+    loud = np.flatnonzero(envelope > 0.05 * envelope.max())
+    if len(loud):
+        phrase = phrase[: (loud[-1] + 1) * frame]
+    phrase = _fade(phrase, rate, ms=5.0)  # So the hard stop is the only edge.
+    silence = np.zeros(int(PROBE_SILENCE_MS * rate / 1000))
+    return (
+        {
+            "probe": "phrase_that_stops",
+            "seconds": seconds,
+            "from_seconds": start / rate,
+        },
+        np.concatenate([phrase, silence]),
+        len(phrase) - int(0.4 * rate),
+        len(phrase),
+    )
+
+
+def _window(signal: np.ndarray, start: int, ms0: int, ms1: int, rate: int):
+    return signal[start + int(ms0 * rate / 1000) : start + int(ms1 * rate / 1000)]
+
+
+def evaluate_memory(model, rig: str, rate: int, work: Path, device) -> list:
+    """
+    How much of the gear's behaviour after a loud event the model reproduces.
+
+    Each window reports where the gear's own tail sits and where the model's
+    error sits, both in dB relative to the loud event itself. Measuring against
+    the event rather than against the window's own truth is what makes the
+    windows comparable: after a phrase stops, the truth decays toward digital
+    silence, and an error-over-truth ratio there divides by almost nothing and
+    explodes. The plain ratio is still reported where the truth has real energy
+    in the window, and left out where it does not.
+
+    Truth comes from the same virtual gear the model was trained on, run at the
+    model's own rate, so the only difference between the two is the model.
+    """
+    probes = list(probe_signals_48k())
+    if rig == "rig_room":
+        probes.append(phrase_that_stops_48k(work))
+    receptive_field = model.receptive_field
+    rows = []
+    for description, probe48, event_start48, event48 in probes:
+        # Lead-in so the model's window is full before the probe begins, and so
+        # the first output sample lines up with the probe's first sample.
+        lead = np.zeros(int(np.ceil(receptive_field * 48_000 / rate)) + 48_000)
+        padded48 = np.concatenate([lead, probe48])
+        truth = virtual_amp.rig_outputs(
+            padded48, rates=(rate,), rigs={rig: virtual_amp.RIGS[rig]}
+        )[rig][rate]
+        x = resample_audio(padded48, 48_000, rate)
+        n = min(len(x), len(truth))
+        pred = _predict(model, torch.Tensor(np.asarray(x[:n], dtype=np.float32)), device)
+        # One output sample per input sample, so the two already share a time
+        # axis; the lead-in is what keeps the warm-up clear of the probe.
+        truth = np.asarray(truth[:n], dtype=np.float64)
+        # The loud event ends `event48` samples into the probe, which itself
+        # starts after the lead-in.
+        event = int(round((len(lead) + event48) * rate / 48_000))
+        event_start = int(round((len(lead) + event_start48) * rate / 48_000))
+        row = dict(description)
+        row["rate"] = rate
+        # Absolute levels, not ratios: every model sees exactly this probe
+        # through exactly this gear, so dBFS compares across models and across
+        # windows without a denominator that can go to zero.
+        row["event_dbfs"] = _energy_dbfs(_band_limit(truth[event_start:event], rate))
+        for ms0, ms1 in MEMORY_WINDOWS_MS:
+            p = _band_limit(_window(pred, event, ms0, ms1, rate), rate)
+            t = _band_limit(_window(truth, event, ms0, ms1, rate), rate)
+            key = f"{ms0}-{ms1}ms"
+            if len(t) == 0:
+                row[f"truth_dbfs_{key}"] = None
+                row[f"error_dbfs_{key}"] = None
+                row[f"esr_{key}"] = None
+                continue
+            truth_energy = float(np.mean(t**2))
+            error_energy = float(np.mean((p - t) ** 2))
+            row[f"truth_dbfs_{key}"] = _energy_dbfs(t)
+            row[f"error_dbfs_{key}"] = _energy_dbfs(p - t)
+            # A ratio only while the gear's tail is above the noise floor of
+            # the arithmetic; after a phrase stops it decays toward silence.
+            row[f"esr_{key}"] = (
+                error_energy / truth_energy if truth_energy > 1e-24 else None
+            )
+        rows.append(row)
+    return rows
+
+
+def evaluate_one(name: str, model_path: Path, data_path: Path, rig: str, work: Path):
+    """Accuracy, aliasing and memory for one model."""
+    device = _device()
+    model = evaluate_ab.load(model_path)
+    x, y, rate = evaluate_ab.validation_pair(data_path, model.receptive_field)
+    pred = _predict(model, x, device)
+    trim = slice(int(0.05 * rate), None)  # Skip the model's warm-up.
+    pred, y = pred[trim], y[trim]
+    result = {
+        "rate": rate,
+        "rig": rig,
+        "receptive_field": int(model.receptive_field),
+        "receptive_field_ms": 1000.0 * model.receptive_field / rate,
+        "esr_native": _esr(pred, y),
+        "esr_audible": _esr(_band_limit(pred, rate), _band_limit(y, rate)),
+        "band_esr_db": evaluate_ab.band_esr_db(pred, y, rate),
+        "size_bytes": model_path.stat().st_size,
+    }
+    result["asr"] = aliasing.measure_nam_file(
+        model_path, host_rate=rate, max_frequency=AUDIBLE_MAX_HZ
+    )
+    result["memory"] = evaluate_memory(model, rig, rate, work, device)
+    return result
+
+
+def evaluation_targets(work: Path):
+    """(name, model path, data config path, rig) for everything to score."""
+    for name, rig, window_ms, rate, v3_only in grid_models():
+        yield (
+            name,
+            work / f"out_{name}" / "model.nam",
+            data_config_path(work, rig, rate, v3_only=v3_only),
+            rig,
+        )
+    # The converted models: a 48 kHz model made to run natively at 96 or 192,
+    # scored against that rate's validation audio for the same rig.
+    for rig in RIGS:
+        for window_ms in WINDOWS:
+            for factor in (2, 4):
+                name = converted_name(rig, window_ms, factor)
+                yield (
+                    name,
+                    work / f"out_{name}" / "model.nam",
+                    data_config_path(work, rig, 48_000 * factor),
+                    rig,
+                )
+
+
+def step_evaluate(work: Path, only=None):
+    """
+    Score every model, writing after each one so the step can be interrupted
+    and picked up again. ASR on a long window at 192 kHz is slow.
+    """
+    results_path = work / "results_grid.json"
+    results = run_ab._load(results_path) if results_path.exists() else {}
+    for name, model_path, data_path, rig in evaluation_targets(work):
+        if only is not None and name not in only:
+            continue
+        if name in results:
+            print(f"{name}: already scored; skipping", flush=True)
+            continue
+        if not model_path.exists():
+            print(f"{name}: {model_path} missing; skipping", flush=True)
+            continue
+        print(f"\n=== Scoring {name}", flush=True)
+        t0 = time.time()
+        results[name] = evaluate_one(name, model_path, data_path, rig, work)
+        results[name]["evaluate_seconds"] = time.time() - t0
+        run_ab._dump(results, results_path)
+        r = results[name]
+        print(
+            f"{name}: ESR {r['esr_audible']:.2e} (audible band), "
+            f"worst ASR {r['asr']['max_asr_db']:.1f} dB, "
+            f"took {r['evaluate_seconds'] / 60:.1f} min",
+            flush=True,
+        )
+    print(f"\nWrote {results_path}")
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -322,7 +643,9 @@ def main():
     if "convert" in steps:
         step_convert(args.work)
     if "evaluate" in steps:
-        raise SystemExit("The evaluate step is not written yet.")
+        step_evaluate(
+            args.work, only=set(args.only.split(",")) if args.only else None
+        )
 
 
 if __name__ == "__main__":

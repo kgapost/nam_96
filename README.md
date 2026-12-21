@@ -53,6 +53,90 @@ Get `input.wav` (the NAM v3 input) [here](https://drive.google.com/file/d/1KbaS4
 Reproduce the results with `python experiments/run_ab.py --v3-input input.wav` and `python experiments/run_memory.py --v3-input input.wav --parallel`.
 More detail: [docs/source/tutorials/hires.rst](docs/source/tutorials/hires.rst).
 
+## Capture your gear on Ubuntu, play it on Windows
+
+### 1. Capture and train (Ubuntu)
+
+```bash
+nam-hires make-input input.wav input_96k.wav          # add --extended for 341/683 ms windows
+# Reamp (below) -> output_96k.wav
+nam-hires prepare input_96k.wav output_96k.wav data_96k.json
+nam-full data_96k.json nam_full_configs/models/wavenet_96k_large.json \
+    nam_full_configs/learning/hq_96k.json outputs/
+```
+
+The reamp is the only manual step. Play `input_96k.wav` out of your interface into
+the device, record what comes back on another input, in one session at 96 kHz and
+24-bit mono. What matters:
+
+- **Don't resample, trim, normalize or process the recording**, and don't put
+  anything else in the signal path. `nam-hires prepare` calibrates the round-trip
+  latency itself from the calibration blips at the start of the file.
+- The recording must be at least as long as the input, and no more than a second
+  longer.
+- Leave headroom: the loudest part should peak below 0 dBFS, with the device set
+  the way you actually play it.
+- Any DAW or recorder that does sample-accurate loopback works (Reaper for Linux,
+  Ardour, or `jack`/PipeWire plus a recorder of your choice).
+
+`nam-hires prepare` then checks the capture and refuses to write a data config if
+the layout, latency or the two repeated validation segments don't look right, so a
+bad reamp fails before you spend time training. Training writes
+`outputs/<date>/model.nam`; see [Training time](#training-time) for how long it
+takes. `nam-hires aliasing outputs/*/model.nam --max-frequency 20000` reports how
+much the finished model aliases.
+
+The official NAM GUI trainer won't accept hi-res or extended input files. Use
+`nam-hires prepare` plus `nam-full`, as above.
+
+### 2. Play the model (Windows)
+
+**The stock [NeuralAmpModelerPlugin](https://github.com/sdatkinson/NeuralAmpModelerPlugin)
+plays these models with no source change.** This trainer writes `.nam` version
+0.7.0, and NAM Core reads 0.5.0 to 0.7.0. Checked here by loading 48, 96 and
+192 kHz models with 85, 341 and 683 ms windows into NeuralAmpModelerCore 0.7.0 and
+into commit `c52bc01` (Core 0.6.2), which is the submodule the plugin currently
+pins: all of them load and run. If an older released binary refuses a file, build
+the plugin from source:
+
+```
+git clone --recurse-submodules https://github.com/sdatkinson/NeuralAmpModelerPlugin
+cd NeuralAmpModelerPlugin
+iPlug2/Dependencies/IPlug/download-iplug-sdks.sh     # Git Bash
+iPlug2/Dependencies/download-prebuilt-libs.sh
+NeuralAmpModeler\scripts\makedist-win.bat full zip   # or open NeuralAmpModeler.sln
+```
+
+The VST3 lands in `NeuralAmpModeler/build-win/`; copy it to
+`C:\Program Files\Common Files\VST3`.
+
+The plugin resamples between the host's rate and the model's, so a 96 kHz model
+plays in a 48 kHz session (2x oversampled, which is where the aliasing figures at
+the top come from). Running the session at the model's own rate skips the
+resampler.
+
+**CPU is set by the model's sample rate, not the host's**: a 96 kHz model costs the
+same in a 48 kHz session as in a 96 kHz one, because it runs at 96 kHz either way.
+Measured with NAM Core itself, 64-sample buffers, Release build, as a share of one
+core of a 2.1 GHz Xeon Silver 4216 (a modern desktop core is roughly twice as
+fast):
+
+| Window | 48 kHz | 96 kHz | 192 kHz |
+|--------|-------:|-------:|--------:|
+| 85 ms  | 22%    | 48%    | 109%    |
+| 341 ms | 27%    | 59%    | 128%    |
+
+96 kHz is comfortable. **192 kHz models exceed one core on that CPU**, so measure
+before building a session around them.
+
+To play a 48 kHz model you already have at 96 or 192 kHz, convert it instead of
+retraining: `nam-hires convert model.nam model_96k.nam --factor 2`. It scales every
+dilation, so the model computes the same thing on the audible band while its
+nonlinearities run on the finer grid; CPU then costs what that rate's column says.
+
+On Linux there is no official plugin; an [LV2 port](https://github.com/mikeoliphant/neural-amp-modeler-lv2)
+exists, untested here with hi-res models.
+
 ## Training time
 
 How long one model of your own gear takes, with the standard v3 capture (3:10, about

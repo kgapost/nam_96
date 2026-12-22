@@ -607,6 +607,127 @@ def step_evaluate(work: Path, only=None):
     return results
 
 
+# --- 6. report ---
+
+# Inference cost with the real plugin engine: NAM Core's `benchmodel`, Release
+# build, 64-sample buffers, 96,000 samples per run, best of three, as a share
+# of one core of an Intel Xeon Silver 4216 at 2.1 GHz. A current desktop core
+# is roughly twice as fast. Measured from the models in this grid; CPU depends
+# on the architecture and the rate, not on which rig was captured.
+CPU_PERCENT_OF_ONE_CORE = {
+    85: {48_000: 20.4, 96_000: 46.1, 192_000: 104.1},
+    341: {48_000: 25.0, 96_000: 56.0, 192_000: 120.7},
+    683: {48_000: 28.4, 96_000: 61.0, 192_000: 132.3},
+}
+
+
+def _memory_error_db(result: dict, window: str = "85-341ms") -> float:
+    """
+    Error after a loud chord, as ESR in dB, averaged over the loudest chord
+    probes. The chord probes keep a quiet tone running underneath, so the
+    ratio stays meaningful; the phrase probe is reported on its own, because
+    after a phrase stops the truth decays toward silence.
+    """
+    values = [
+        row[f"esr_{window}"]
+        for row in result["memory"]
+        if row["probe"] == "chord"
+        and row["chord_level"] == 0.6
+        and row.get(f"esr_{window}") is not None
+    ]
+    if not values:
+        return None
+    return float(10 * np.log10(float(np.mean(values))))
+
+
+def step_report(work: Path):
+    """The README's grid table, built from results_grid.json."""
+    results = run_ab._load(work / "results_grid.json")
+    columns = [
+        ("48 kHz", lambda rig, w: model_name(rig, w, 48_000)),
+        ("96 kHz", lambda rig, w: model_name(rig, w, 96_000)),
+        ("192 kHz", lambda rig, w: model_name(rig, w, 192_000)),
+        ("96 conv.", lambda rig, w: converted_name(rig, w, 2)),
+        ("192 conv.", lambda rig, w: converted_name(rig, w, 4)),
+    ]
+    rate_of = {"48 kHz": 48_000, "96 kHz": 96_000, "192 kHz": 192_000,
+               "96 conv.": 96_000, "192 conv.": 192_000}
+    lines = []
+    header = "| Window | Measure | " + " | ".join(c[0] for c in columns) + " |"
+    lines.append(header)
+    lines.append("|---|---|" + "---:|" * len(columns))
+
+    def cell(name, fn):
+        r = results.get(name)
+        return fn(r) if r else "-"
+
+    for window_ms in WINDOWS:
+        rows = []
+        for rig in RIGS:
+            rows.append(
+                (
+                    f"ESR, {rig}",
+                    lambda rig=rig: [
+                        cell(c[1](rig, window_ms), lambda r: f"{r['esr_audible']:.4f}")
+                        for c in columns
+                    ],
+                )
+            )
+        rows.append(
+            (
+                "Worst aliasing, amp (dB)",
+                lambda: [
+                    cell(c[1]("amp", window_ms), lambda r: f"{r['asr']['max_asr_db']:.0f}")
+                    for c in columns
+                ],
+            )
+        )
+        for rig in RIGS:
+            rows.append(
+                (
+                    f"Error after a loud chord, {rig} (dB)",
+                    lambda rig=rig: [
+                        cell(
+                            c[1](rig, window_ms),
+                            lambda r: (
+                                f"{_memory_error_db(r):.0f}"
+                                if _memory_error_db(r) is not None
+                                else "-"
+                            ),
+                        )
+                        for c in columns
+                    ],
+                )
+            )
+        rows.append(
+            (
+                "CPU, % of one core",
+                lambda: [
+                    f"{CPU_PERCENT_OF_ONE_CORE[window_ms][rate_of[c[0]]]:.0f}%"
+                    for c in columns
+                ],
+            )
+        )
+        rows.append(
+            (
+                "Size (KB)",
+                lambda: [
+                    cell(c[1]("amp", window_ms), lambda r: f"{r['size_bytes'] / 1024:.0f}")
+                    for c in columns
+                ],
+            )
+        )
+        for i, (label, fn) in enumerate(rows):
+            window_cell = f"**{window_ms} ms**" if i == 0 else ""
+            lines.append(f"| {window_cell} | {label} | " + " | ".join(fn()) + " |")
+    table = "\n".join(lines)
+    print(table)
+    out = work / "results_table.md"
+    out.write_text(table + "\n")
+    print(f"\nWrote {out}")
+    return table
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -618,7 +739,7 @@ def main():
         "--work", type=Path, default=REPO / "experiments" / "work_grid"
     )
     parser.add_argument("--epochs", type=int, default=200)
-    parser.add_argument("--steps", default="data,train,convert,evaluate")
+    parser.add_argument("--steps", default="data,train,convert,evaluate,report")
     parser.add_argument(
         "--only",
         default=None,
@@ -646,6 +767,8 @@ def main():
         step_evaluate(
             args.work, only=set(args.only.split(",")) if args.only else None
         )
+    if "report" in steps:
+        step_report(args.work)
 
 
 if __name__ == "__main__":

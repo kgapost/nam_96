@@ -1,7 +1,9 @@
 {
     "_notes": [
-        "96 kHz reamp of the NAM v3 input upsampled with `nam-hires make-input`.",
-        "Easiest: let `nam-hires prepare` write this file for you (it calibrates the delay and checks the data).",
+        "One 96 kHz pair: a dry input file and the same performance through your gear.",
+        "Works either for a reamp of the NAM v3 input made with `nam-hires make-input`, or for any two files of your own at the same rate.",
+        "For a v3 reamp, let `nam-hires prepare` write this file for you: it calibrates the delay and checks the data.",
+        "For your own pair, set x_path, y_path and delay by hand, and check that the held-out tail below contains real playing.",
         "delay is in samples at 96 kHz (twice the 48 kHz number for the same latency).",
         "ny=16384 at 96 kHz spans the same time as the standard 8192 at 48 kHz.",
         "Training starts at 10 s, after the first validation segment of the v3 file, so the validation audio (repeated at the end) is never trained on.",

@@ -2,9 +2,48 @@
 
 Capture and train [NAM](https://github.com/sdatkinson/neural-amp-modeler) models at 96 kHz to reduce aliasing.
 
-## Goal
+## Why nam_96
 
-At 48 kHz, the harmonics a NAM's activations create above 24 kHz fold back into the audible band as inharmonic noise (aliasing), most audible on high notes played hard. Here the capture, training and export all run at 96 kHz. The receptive field and training windows are doubled, so the model sees the same 85 ms of history as at 48 kHz. The official NAM plugin plays 96 kHz models directly, or 2x oversampled at a 48 kHz host.
+### Two things a standard NAM gets wrong
+
+**It aliases.** An amp distorts, and distortion makes harmonics above the note you
+played. At 48 kHz, every harmonic above 24 kHz folds back down into the audible band
+and lands on frequencies that have nothing to do with what you played. It sounds like
+grit or buzz that does not track the music, and it is worst on high notes hit hard.
+
+**It forgets too fast.** A standard NAM sees 85 ms of history. A compressor releasing,
+a power supply sagging back, a cab ringing in a room: all of that runs for hundreds of
+milliseconds. A model whose window is shorter than the behaviour it is modelling cannot
+represent that behaviour at all. It has to guess, and it guesses the average.
+
+### Two things that fix them
+
+**Run the model at a higher rate.** Capture, train and export at 96 kHz, so the
+harmonics the model creates have somewhere to go instead of folding back.
+
+**Give the model a longer memory.** Widen the receptive field to 341 or 683 ms, so the
+slow behaviour is inside the window the model can actually see.
+
+### What that buys
+
+Each row changes one thing and holds everything else fixed, from the 32-model grid
+below:
+
+| | Standard NAM | nam_96 | |
+|---|---:|---:|---|
+| Aliasing, amp (worst ASR) | −27 dB at 48 kHz | **−56 dB at 96 kHz** | 29 dB less folded-back junk |
+| Accuracy, amp + cab + room (ESR) | 0.2346 at 85 ms | **0.0165 at 341 ms** | 14x less error |
+
+Both numbers are errors, so lower is better. The cost is CPU: a 96 kHz model with a
+341 ms window runs at about 56% of one older desktop core, against 20% for a standard
+48 kHz one.
+
+**One condition, and it is not optional.** The rate advantage only survives if your DAW
+runs at the model's rate. The stock plugin's resampler has no anti-aliasing filter, so
+playing a 96 kHz model on a 48 kHz host folds the model's own harmonics straight back
+and leaves you worse off than a plain 48 kHz model. Measured in
+[Which rate should I run?](#which-rate-should-i-run). The long-memory advantage has no
+such condition: it holds at any host rate.
 
 ## Results
 
@@ -13,6 +52,10 @@ on two simulated rigs, plus every 48 kHz model converted to run natively at 96 a
 192 kHz. Large WaveNet (24/12), the same recipe and 200 epochs throughout. The rigs
 are simulated at 768 kHz, so the truth they are scored against has no aliasing of its
 own. The full numbers are in [the grid table](#the-full-grid).
+
+Both measures below are errors, so **lower is better** for each: ESR is a ratio where
+0 would be perfect, and ASR is quoted in dB below the signal, so a more negative
+number is cleaner.
 
 Three things came out of it.
 
@@ -52,11 +95,13 @@ room or a long decay in it. That costs 56 to 61% of one older desktop core. 192 
 pushes the aliasing far lower still, but needs more than a whole core of that CPU to
 do it, and at 96 kHz the aliasing is already well below anything you can hear.
 
-ASR is the aliasing-to-signal ratio for pure tones, counting only 20 Hz to 20 kHz;
-lower is better. ESR is the error-to-signal ratio on validation audio the model never
-trained on, measured through the same 20 kHz low-pass at every rate so the rates are
-compared over one band. No low-pass or other filter is used anywhere in the player to
-produce these numbers.
+ASR is the aliasing-to-signal ratio for pure tones, counting only 20 Hz to 20 kHz.
+ESR is the error-to-signal ratio on validation audio the model never trained on,
+measured through the same 20 kHz low-pass at every rate so the rates are compared
+over one band. Both are errors: lower is better. An ESR of 0 would be a perfect
+match, 0.01 means the error carries 1% of the signal's energy, and an ASR of -56 dB
+is cleaner than one of -27 dB. No low-pass or other filter is used anywhere in the
+player to produce these numbers.
 
 ## Optional: long memory (341 or 683 ms)
 
@@ -91,69 +136,150 @@ what you are capturing has a space in it, use 341 ms at least.
 
 For gear without slow dynamics, keep the 85 ms default.
 
-## Use (Ubuntu)
+## Train your NAM model, and play
+
+### 1. Train (Linux, macOS or Windows)
+
+Training is plain Python and PyTorch, so it runs wherever they do. A CUDA GPU is
+strongly recommended — see [Training time](#training-time) for the numbers.
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate   # Python >= 3.10 (apt install python3-venv)
-pip install -e .                                     # On Linux, PyTorch from pip includes CUDA
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -e .
+```
 
-nam-hires make-input input.wav input_96k.wav         # input.wav: the standard NAM v3 input
+Python 3.10 or newer (on Debian/Ubuntu, `apt install python3-venv`). On Linux, PyTorch
+from pip already includes CUDA. On Windows it does not, so install the CUDA build
+first: `pip install torch --index-url https://download.pytorch.org/whl/cu121`.
+
+#### If you already have two WAV files
+
+The usual case: one file of the dry signal (DI) and one of the same performance through
+the gear (the amp's output). Both must be:
+
+- **The same sample rate**, and that rate is the rate your model will run at. To get the
+  aliasing benefit the capture itself has to be at 96 kHz — a 48 kHz capture can only
+  make a 48 kHz model.
+- **Aligned in time, or close to it.** Any round-trip latency from reamping has to be
+  declared, see below.
+- **Mono, 24-bit, unprocessed.** No normalizing, trimming, resampling or plugins. The
+  dry file must be the exact signal that went into the gear.
+- **Roughly the same length.** The output may be up to a second longer than the input.
+
+Copy the single-pair template and point it at your files:
+
+```bash
+cp nam_full_configs/data/single_pair_96k.json data.json
+```
+
+Edit `common.x_path` (dry) and `common.y_path` (through the gear) to absolute paths.
+The template holds out the last 9 seconds for validation (`"stop_seconds": -9.0` on
+train, `"start_seconds": -9.0` on validation, negative meaning "from the end"); widen
+that if your files are long, and make sure the held-out part contains real playing.
+
+Then set `common.delay`, the number of samples the output lags the input. If the two
+files were rendered through a plugin, or your DAW compensated for latency, it is 0. To
+measure it:
+
+```python
+import numpy as np
+from scipy.signal import correlate
+from nam.data import wav_to_np
+
+rate = 96_000
+x = np.asarray(wav_to_np("di_96k.wav"), dtype=np.float64)
+y = np.asarray(wav_to_np("amp_96k.wav"), dtype=np.float64)
+n = min(len(x), len(y), rate * 20)
+c = correlate(y[:n] - y[:n].mean(), x[:n] - x[:n].mean(), mode="full", method="fft")
+print("delay =", int(np.argmax(np.abs(c))) - (n - 1), "samples")
+```
+
+That lag includes the gear's own group delay as well as the interface's latency. Only
+the interface part should be removed; a few samples of gear delay belongs in the target,
+because it is part of what the model should reproduce. In practice interface latency is
+hundreds or thousands of samples and gear delay is a handful, so the measured number is
+the right answer unless it comes back very small.
+
+Now train. Pick the model config by how long the gear's memory is:
+
+| Config | Window | Use it for |
+|---|---|---|
+| `models/wavenet_96k_large.json` | 85 ms | A plain amp or pedal |
+| `models/wavenet_96k_large_long.json` | 341 ms | Compression, sag, a cab or a room |
+
+```bash
+nam-full data.json nam_full_configs/models/wavenet_96k_large.json \
+    nam_full_configs/learning/hq_96k.json outputs/ --no-show
+```
+
+Training writes `outputs/<date>/model.nam`. On Windows use `^` instead of `\` to
+continue a line, or put it all on one. `--no-show` matters: without it the run opens a
+plot window at the end and waits, which hangs on a headless machine. Add `--no-plots`
+to skip the plots entirely.
+
+#### If you don't have a capture yet
+
+Capturing with this repo's own input file is the better path: it gets you latency
+calibration, data checks, and the extended material that long windows need.
+
+```bash
+nam-hires make-input input.wav input_96k.wav     # add --extended for 341/683 ms windows
 # Reamp input_96k.wav through your gear at 96 kHz -> output_96k.wav
 nam-hires prepare input_96k.wav output_96k.wav data_96k.json
 nam-full data_96k.json nam_full_configs/models/wavenet_96k_large.json \
-    nam_full_configs/learning/hq_96k.json outputs/
-nam-hires aliasing outputs/*/model.nam               # Optional: measure aliasing
+    nam_full_configs/learning/hq_96k.json outputs/ --no-show
 ```
 
-Get `input.wav` (the NAM v3 input) [here](https://drive.google.com/file/d/1KbaS4oXXNEuh2aCPLwKrPdf5KFOjda8G/view).
-Reproduce the results with `python experiments/run_ab.py --v3-input input.wav` and `python experiments/run_memory.py --v3-input input.wav --parallel`.
+Get `input.wav` (the standard NAM v3 input)
+[here](https://drive.google.com/file/d/1KbaS4oXXNEuh2aCPLwKrPdf5KFOjda8G/view).
+
+The reamp is the only manual step. Play `input_96k.wav` out of your interface into the
+device, record what comes back on another input, in one session at 96 kHz and 24-bit
+mono. What matters:
+
+- **Don't resample, trim, normalize or process the recording**, and don't put anything
+  else in the signal path. `nam-hires prepare` calibrates the round-trip latency itself
+  from the calibration blips at the start of the file, so you don't measure it by hand.
+- The recording must be at least as long as the input, and no more than a second longer.
+- Leave headroom: the loudest part should peak below 0 dBFS, with the device set the way
+  you actually play it.
+- Any DAW or recorder that does sample-accurate loopback works — Reaper, Ardour, or
+  `jack`/PipeWire plus a recorder on Linux; Reaper or your usual DAW on Windows and
+  macOS.
+
+`nam-hires prepare` then checks the capture and refuses to write a data config if the
+layout, latency or the two repeated validation segments don't look right, so a bad reamp
+fails before you spend time training.
+
+#### Either way
+
+`nam-hires aliasing outputs/*/model.nam --max-frequency 20000` reports how much the
+finished model aliases.
+
+The official NAM GUI trainer won't accept hi-res or extended input files. Use `nam-full`
+as above.
+
+Reproduce this README's results with `python experiments/run_ab.py --v3-input input.wav`
+and `python experiments/run_memory.py --v3-input input.wav --parallel`.
 More detail: [docs/source/tutorials/hires.rst](docs/source/tutorials/hires.rst).
-
-## Capture your gear on Ubuntu, play it on Windows
-
-### 1. Capture and train (Ubuntu)
-
-```bash
-nam-hires make-input input.wav input_96k.wav          # add --extended for 341/683 ms windows
-# Reamp (below) -> output_96k.wav
-nam-hires prepare input_96k.wav output_96k.wav data_96k.json
-nam-full data_96k.json nam_full_configs/models/wavenet_96k_large.json \
-    nam_full_configs/learning/hq_96k.json outputs/
-```
-
-The reamp is the only manual step. Play `input_96k.wav` out of your interface into
-the device, record what comes back on another input, in one session at 96 kHz and
-24-bit mono. What matters:
-
-- **Don't resample, trim, normalize or process the recording**, and don't put
-  anything else in the signal path. `nam-hires prepare` calibrates the round-trip
-  latency itself from the calibration blips at the start of the file.
-- The recording must be at least as long as the input, and no more than a second
-  longer.
-- Leave headroom: the loudest part should peak below 0 dBFS, with the device set
-  the way you actually play it.
-- Any DAW or recorder that does sample-accurate loopback works (Reaper for Linux,
-  Ardour, or `jack`/PipeWire plus a recorder of your choice).
-
-`nam-hires prepare` then checks the capture and refuses to write a data config if
-the layout, latency or the two repeated validation segments don't look right, so a
-bad reamp fails before you spend time training. Training writes
-`outputs/<date>/model.nam`; see [Training time](#training-time) for how long it
-takes. `nam-hires aliasing outputs/*/model.nam --max-frequency 20000` reports how
-much the finished model aliases.
-
-The official NAM GUI trainer won't accept hi-res or extended input files. Use
-`nam-hires prepare` plus `nam-full`, as above.
 
 ### 2. Play the model (Windows)
 
 **The stock [NeuralAmpModelerPlugin](https://github.com/sdatkinson/NeuralAmpModelerPlugin)
-plays these models with no source change.** This trainer writes `.nam` version
-0.7.0, and NAM Core reads 0.5.0 to 0.7.0. Checked here by loading 48, 96 and
-192 kHz models with 85, 341 and 683 ms windows into NeuralAmpModelerCore 0.7.0 and
-into commit `c52bc01` (Core 0.6.2), which is the submodule the plugin currently
-pins: all of them load and run. If an older released binary refuses a file, build
-the plugin from source:
+loads and runs these models with no source change — but only run it at the model's own
+sample rate.** This trainer writes `.nam` version 0.7.0, and NAM Core reads 0.5.0 to
+0.7.0. Checked here by running 48, 96 and 192 kHz models with 85, 341 and 683 ms
+windows through the plugin's own `ResamplingNAM`, at host rates of 48, 96 and 192 kHz:
+every combination loads and runs, the plugin always runs the model at the model's own
+rate (it never quietly downsamples the model to save CPU), and it scales a long model's
+prewarm correctly — 65533 model samples becomes 131066 host samples for a 683 ms model
+on a 192 kHz host. The harness reproduces this repo's own measurements to floating
+point, and at native rates reproduces the grid's published −27.2 / −55.2 / −102.7 dB.
+
+What it does *not* do correctly is resample, and that costs more than everything above
+is worth: see the warning below. If an older released binary refuses a file, build the
+plugin from source:
 
 ```
 git clone --recurse-submodules https://github.com/sdatkinson/NeuralAmpModelerPlugin
@@ -166,11 +292,18 @@ NeuralAmpModeler\scripts\makedist-win.bat full zip   # or open NeuralAmpModeler.
 The VST3 lands in `NeuralAmpModeler/build-win/`; copy it to
 `C:\Program Files\Common Files\VST3`.
 
-The plugin resamples between the host's rate and the model's, so a 96 kHz model
-plays in a 48 kHz session, 2x oversampled. Running the session at the model's own
-rate skips the resampler. The aliasing figures in this README are measured with the
-host at the model's own rate, which is the model on its own without the resampler in
-the way.
+**Run the session at the model's own rate.** The plugin resamples between the host's
+rate and the model's, and its resampler has no anti-aliasing filter on either leg:
+measured, a 47 kHz tone inside a 96 kHz model arrives at a 48 kHz output at full
+amplitude, folded down to 1 kHz. A 96 kHz model in a 48 kHz session therefore scores
+−23.4 dB worst-case aliasing, against −27.2 dB for a plain 48 kHz model and −55.1 dB
+for the same 96 kHz model through a correct resampler. The model is not at fault and
+loses nothing; the resampler undoes the benefit and then some. See
+[Which rate should I run?](#which-rate-should-i-run) for the measurements.
+
+The aliasing figures elsewhere in this README are measured with the host at the
+model's own rate, which is the model on its own with no resampler in the way. They
+are what you get in a 96 kHz session, and only there.
 
 **CPU is set by the model's sample rate, not the host's**: a 96 kHz model costs the
 same in a 48 kHz session as in a 96 kHz one, because it runs at 96 kHz either way.
@@ -208,27 +341,48 @@ not just vanish: they fold back down and land on wrong notes. That is aliasing, 
 it sounds like grit or buzz that does not follow what you play. The higher the rate
 inside the model, the more room there is up top, so less folds back down.
 
-So the DAW rate does not change how much aliasing is made. It is made inside the
-model, at the model's rate. All the DAW rate decides is whether the plugin has to
-resample. Resampling costs a little quality, but far less than the aliasing it saves.
+The aliasing is made inside the model, at the model's rate. The DAW rate decides
+whether the plugin has to resample — and that turns out to matter enormously, because
+**the stock plugin's resampler has no anti-aliasing filter.**
 
-Best first:
+That is measured, not guessed. Running the plugin's own `ResamplingNAM` with a tone
+generated inside it at the model's rate, here is what reaches a 48 kHz output:
+
+| Tone inside a 96 kHz model | Should reach a 48 kHz output at | Actually arrives at |
+|---|---|---|
+| 23 kHz | full level, 23 kHz | full level, 23 kHz (correct) |
+| 30 kHz | nothing | **full level, folded to 18 kHz** |
+| 47 kHz | nothing | **full level, folded to 1 kHz** |
+
+Nothing above the output's Nyquist is attenuated even slightly. So every harmonic the
+model makes between 24 kHz and its own Nyquist lands back in the audible band at full
+amplitude. The effect on a real model, same tones, same measurement as the grid:
+
+| Amp, 85 ms window | Worst aliasing through the stock plugin | Through a correct resampler |
+|---|---:|---:|
+| 48 kHz model, 48 kHz DAW | −27.2 dB | −27.2 dB (nothing resamples) |
+| 96 kHz model, 48 kHz DAW | **−23.4 dB** | −55.1 dB |
+| 192 kHz model, 48 kHz DAW | **−25.5 dB** | −100.9 dB |
+
+The models are fine: with a correct resampler they deliver their full advantage. The
+plugin throws away 32 dB of it for a 96 kHz model and 75 dB for a 192 kHz one, leaving
+you slightly *worse* off than plain 48 kHz NAM. The same flaw hits stock NAM users in
+the other direction: a 48 kHz model on a 96 kHz host folds anything above 24 kHz in the
+input straight into what the model sees.
+
+So, best first:
 
 | Place | DAW | Inside the model | What you get |
 |-------|-----|------------------|--------------|
-| 1 | 192 kHz | 192 kHz | Least aliasing. No resampling. Also by far the heaviest, for a gain over 2nd place you will most likely never hear. |
-| 1 | 96 kHz  | 192 kHz | The same low aliasing. The plugin resamples, which costs very little. |
-| 3 | 96 kHz  | 96 kHz  | **The one to use.** Clearly better than 5th place, cheap enough to play, nothing to think about. |
-| 3 | 48 kHz  | 96 kHz  | The same model, so the same low aliasing, then resampled down to 48 kHz. |
-| 5 | 48 kHz  | 48 kHz  | The most aliasing. This is plain NAM. |
+| 1 | 192 kHz | 192 kHz | Least aliasing, and no resampling. The heaviest by far, for a gain over 2nd place you will most likely never hear. |
+| 2 | 96 kHz  | 96 kHz  | **The one to use.** No resampling, 29 dB less aliasing than plain NAM, cheap enough to play. |
+| 3 | 48 kHz  | 48 kHz  | Plain NAM. Not good, but at least nothing resamples. |
+| 4 | 48 kHz  | 96 or 192 kHz | **Avoid.** Measurably worse than plain NAM until the resampler is fixed. |
+| 4 | 96 kHz  | 192 kHz | **Avoid**, for the same reason. |
 
-The two pairs really are ties, so they share a place. 1st and 2nd run the same model,
-and so do 3rd and 4th; all that separates each pair is the resampler, and it is far
-too quiet to matter either way. If you want to split them: matching the DAW to the
-model skips the resampler, while a 48 kHz DAW cuts off everything above 24 kHz on the
-way out, which throws away the part of the aliasing you could not hear anyway. That
-is tidier if a distorting plugin comes after the amp, because such a plugin can drag
-ultrasonic junk back down into hearing. Both effects are small.
+**Match your DAW's rate to the model's rate.** That is the whole rule, and with this
+resampler it is not a tie-breaker — it is the difference between the model's advantage
+arriving and being destroyed.
 
 **The one real step is 48 kHz to 96 kHz inside the model**: 29 dB less aliasing on
 the amp at an 85 ms window, measured. The grid has since answered what the next
@@ -282,7 +436,8 @@ How to read it:
   20 Hz to 20 kHz. It is quoted for the amp, which aliases more than the cab-and-room
   rig because the cab filters the high harmonics away before they can fold back.
 - **Error after a loud chord** is the error in the 85 to 341 ms window after a loud
-  chord, as a ratio to the truth in that window, in dB.
+  chord, as a ratio to the truth in that window, in dB. It is an error too, so a more
+  negative number is better.
 - **CPU** is NAM Core itself, 64-sample buffers, Release build, as a share of one
   core of a 2.1 GHz Xeon Silver 4216; a current desktop core is roughly twice as
   fast. It follows the model's rate, not the host's.

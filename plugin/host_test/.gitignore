@@ -1,0 +1,10 @@
+# Built here, not checked in: see README.md for the compile line.
+plugin_check
+resampler_probe
+probe_in
+# Scratch audio and results from a run
+_in_*.f64
+_out_*.f64
+*.f64
+plugin_asr.json
+plugin_vs_ideal.json

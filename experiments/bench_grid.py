@@ -29,7 +29,7 @@ WINDOWS = (85, 341, 683)
 CHANNELS = 24  # Large
 NY_AT_48K = 8192
 SEGMENTS_PER_EPOCH = 2_100  # the extended capture file, at every rate
-EPOCHS = 200
+EPOCHS = 800  # run_grid.py's default
 # Two rigs x nine models, plus one 683 ms / 96 kHz control per rig.
 MODELS_IN_GRID = 2 * 9 + 2
 

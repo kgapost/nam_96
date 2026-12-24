@@ -332,7 +332,7 @@ def main():
     parser.add_argument(
         "--work", type=Path, default=REPO / "experiments" / "work_memory"
     )
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=800)
     parser.add_argument("--steps", default="data,train,evaluate")
     parser.add_argument(
         "--parallel", action="store_true", help="Train both models at the same time"

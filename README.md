@@ -26,17 +26,41 @@ slow behaviour is inside the window the model can actually see.
 
 ### What that buys
 
-Each row changes one thing and holds everything else fixed, from the 32-model grid
-below:
+Measured on simulated gear. The aliasing row is the average of every amp model we
+trained at each rate (9 and 16 models), because single trainings differ by several dB.
+The accuracy row is one pair from the 32-model grid below, both 96 kHz and the Large
+(24/12) size, so there "Standard NAM" means the standard window, not the smaller stock
+16/8 network:
 
 | | Standard NAM | nam_96 | |
 |---|---:|---:|---|
-| Aliasing, amp (worst ASR) | −27 dB at 48 kHz | **−56 dB at 96 kHz** | 29 dB less folded-back junk |
+| Aliasing, amp (worst ASR) | −33 dB at 48 kHz | **−54 dB at 96 kHz** | 21 dB less folded-back junk |
 | Accuracy, amp + cab + room (ESR) | 0.2346 at 85 ms | **0.0165 at 341 ms** | 14x less error |
 
-Both numbers are errors, so lower is better. The cost is CPU: a 96 kHz model with a
-341 ms window runs at about 56% of one older desktop core, against 20% for a standard
-48 kHz one.
+Both numbers are errors, so lower is better ([the metrics, explained](#the-metrics)).
+The cost is CPU: a 96 kHz model with a 341 ms window runs at about 56% of one older
+desktop core, against 20% for a 48 kHz model of the same Large size with an 85 ms
+window.
+
+### Two more things that help: training longer, and the right audio
+
+**More epochs.** Stock NAM trains for 100 epochs by default. Our 96 kHz recipe
+(`hq_96k`) uses 800. Doubling the grid's 200 epochs to 400 on one model (amp, 341 ms,
+96 kHz) cut its error by more than half. It costs only training time: the finished
+model uses the same CPU.
+
+**More training audio, of the right kind.** The standard NAM capture file is 3 min
+10 s long. `nam-hires make-input --extended` makes it 6 min 46 s, adding phrases that
+stop into silence, level jumps and sweeps. That helps most when the gear has a long
+tail to learn:
+
+| Validation ESR (lower is better) | Less | More | |
+|---|---:|---:|---|
+| Epochs, 200 to 400: amp, 341 ms | 0.0034 | **0.0014** | 59% less error |
+| Audio, standard to extended: amp + cab + room, 683 ms | 0.0194 | **0.0120** | 38% less error |
+| Audio, standard to extended: amp alone, 683 ms | 0.0031 | 0.0030 | almost no change |
+
+All at 96 kHz, one training run each.
 
 **One condition, and it is not optional.** The rate advantage only survives if your DAW
 runs at the model's rate. The stock plugin's resampler has no anti-aliasing filter, so
@@ -44,6 +68,44 @@ playing a 96 kHz model on a 48 kHz host folds the model's own harmonics straight
 and leaves you worse off than a plain 48 kHz model. Measured in
 [Which rate should I run?](#which-rate-should-i-run). The long-memory advantage has no
 such condition: it holds at any host rate.
+
+## The metrics
+
+**Lower is better for every one of these.** For values in dB, lower means more
+negative, except the recovery gap, where 0 dB is perfect.
+
+| Metric | What it measures | Perfect | Good | How to read it | What influences it, strongest first |
+|---|---|---:|---:|---|---|
+| **ESR** (error-to-signal ratio) | How far the model's output is from the real gear's, on audio it never trained on | 0 | below 0.01 | 0.01 = the error has 1% of the signal's energy, or 10% of its amplitude | Window, if the gear has a room or slow behaviour. Then epochs and model size, then the training audio. **Not** the sample rate. [All settings compared](#every-window-rate-and-size) |
+| **ASR** (aliasing-to-signal ratio) | False tones added by aliasing, 20 Hz to 20 kHz. We quote the worst test tone | −∞ dB | below −50 dB | Every −20 dB is 10x less amplitude: −40 dB is 1/100, −60 dB is 1/1000 | Sample rate the model runs at, and a DAW at that same rate. **Not** window or model size. Luck matters: identical trainings differ by up to 13 dB. The gear matters too: more high harmonics, more aliasing |
+| **Error after a loud chord** | ESR in dB, only 85 to 341 ms after a loud chord, while the gear's gain recovers | −∞ dB | below −20 dB | −10 dB = 10% of the energy, −20 dB = 1% | Window. Then, by 1 to 2 dB each, model size, epochs and the structure of the training audio. The sample rate changes little |
+| **Recovery gap** | How far the model's volume is from the gear's over that same stretch | 0 dB | below 1 dB | 1.7 dB = the volume is off by 1.7 dB on average (our amp, 341 ms at 96 kHz) | Window. Then model size, the *structure* of the training audio (quiet sound must keep playing while the gear recovers), and epochs |
+| **Replicate ESR** | How much the gear differs from itself when the same audio is played twice. It checks the capture, not the model | 0 | below 0.01 | Above 0.01, `nam-hires prepare` rejects the capture: look for noise, drift or modulation effects | The capture only: noise, cables, gear that drifts or modulates. **Not** the training |
+| **CPU** | Share of one processor core needed to play the model | 0% | below about 60% | At 100% it cannot keep up in real time | Sample rate, then window and model size. **Not** the training audio or epochs |
+
+What each change was worth, on the simulated amp with a 341 ms window at 96 kHz:
+
+| Change | ESR | Recovery gap |
+|---|---:|---:|
+| Starting point: 24/12 channels, 200 epochs, extended audio | 0.0034 | 1.7 dB |
+| 400 epochs | **0.0014** | 1.5 dB |
+| Bigger model, 48/24 channels (costs CPU) | 0.0015 | **1.3 dB** |
+| + 160 s of loud bursts, each with quiet sound playing right after | 0.0025 | 1.4 dB |
+| + the same 160 s, but with silence right after each burst | 0.0030 | 1.7 dB |
+
+The last two rows add the same sounds and the same length: for recovery, the structure
+of the audio is what counts. These are single training runs, so treat small differences
+with care. The replicate ESR row above is general capture advice, not a measurement.
+
+For ESR, the stock NAM trainer calls below 0.01 "Great!" and below 0.035 "Not bad!".
+The "good" values for ASR, the two recovery metrics and CPU are our rules of thumb, not
+the result of listening tests.
+
+No single number is enough. ESR is dominated by the loud parts, so it can look fine
+while aliasing or slow recovery is still wrong. Compare ESRs only when they were
+measured on the same gear and the same validation audio. Training also uses two internal
+losses, MSE (plain squared error) and MRSTFT (difference between spectrograms); the
+exported model is the epoch with the best validation ESR.
 
 ## Results
 
@@ -53,15 +115,17 @@ on two simulated rigs, plus every 48 kHz model converted to run natively at 96 a
 are simulated at 768 kHz, so the truth they are scored against has no aliasing of its
 own. The full numbers are in [the grid table](#the-full-grid).
 
-Both measures below are errors, so **lower is better** for each: ESR is a ratio where
-0 would be perfect, and ASR is quoted in dB below the signal, so a more negative
-number is cleaner.
+200 epochs leaves accuracy unclaimed. Retraining one cell (amp, 341 ms, 96 kHz) for
+400 epochs cut its ESR from 0.0034 to 0.0014. The comparisons are between models
+trained alike, but read the absolute ESRs as undertrained. The recipe for your own
+captures (`hq_96k`) runs 800 epochs, and that is now the grid runner's default too.
 
 Three things came out of it.
 
 **The sample rate buys cleanliness, not accuracy.** Going from 48 to 96 to 192 kHz
 leaves the error almost where it was, and takes tens of dB off the aliasing at each
-doubling: 29 dB on the first step here, another 47 dB on the second.
+doubling: about 21 dB on the first step and another 46 dB on the second, averaged over
+every amp model we trained. The single models below show a bigger first step, by luck:
 
 | Amp, 85 ms window        | 48 kHz  | 96 kHz  | 192 kHz |
 |--------------------------|--------:|--------:|--------:|
@@ -87,21 +151,19 @@ decimal places and the aliasing drops by about 20 dB, for no retraining:
 | Validation ESR       | 0.0056        | 0.0055          | 0.0054        |
 | Worst aliasing (ASR) | -27 dB        | -47 dB          | -56 dB        |
 
-So conversion is worth doing to models you already have, and training at the rate is
-still worth about 9 dB more on top.
+So conversion is worth doing to models you already have. The table makes training at
+96 kHz look cleaner still, but that is luck. Repeating both five times with different
+random seeds (amp, 341 ms) gave −52 dB on average for trained and −54 dB for converted,
+with single runs anywhere from −47 to −60 dB. Accuracy was the same too (ESR 0.0033 and
+0.0032). `experiments/run_seeds.py` runs the comparison.
 
 **What to use:** 96 kHz, with a 341 ms window for most gear and 683 ms if it has a
 room or a long decay in it. That costs 56 to 61% of one older desktop core. 192 kHz
 pushes the aliasing far lower still, but needs more than a whole core of that CPU to
 do it, and at 96 kHz the aliasing is already well below anything you can hear.
 
-ASR is the aliasing-to-signal ratio for pure tones, counting only 20 Hz to 20 kHz.
-ESR is the error-to-signal ratio on validation audio the model never trained on,
-measured through the same 20 kHz low-pass at every rate so the rates are compared
-over one band. Both are errors: lower is better. An ESR of 0 would be a perfect
-match, 0.01 means the error carries 1% of the signal's energy, and an ASR of -56 dB
-is cleaner than one of -27 dB. No low-pass or other filter is used anywhere in the
-player to produce these numbers.
+ESR here is measured through the same 20 kHz low-pass at every rate, so the rates are
+compared over one band. No filter is used in the player to produce these numbers.
 
 ## Optional: long memory (341 or 683 ms)
 
@@ -224,7 +286,7 @@ Capturing with this repo's own input file is the better path: it gets you latenc
 calibration, data checks, and the extended material that long windows need.
 
 ```bash
-nam-hires make-input input.wav input_96k.wav     # add --extended for 341/683 ms windows
+nam-hires make-input input.wav input_96k.wav --detailed
 # Reamp input_96k.wav through your gear at 96 kHz -> output_96k.wav
 nam-hires prepare input_96k.wav output_96k.wav data_96k.json
 nam-full data_96k.json nam_full_configs/models/wavenet_96k_large.json \
@@ -233,6 +295,20 @@ nam-full data_96k.json nam_full_configs/models/wavenet_96k_large.json \
 
 Get `input.wav` (the standard NAM v3 input)
 [here](https://drive.google.com/file/d/1KbaS4oXXNEuh2aCPLwKrPdf5KFOjda8G/view).
+
+There are three input files to choose from. Each contains the whole standard file:
+
+| Option | Length | Use it for |
+|---|---|---|
+| (none) | 3 min 10 s | A plain amp or pedal, 85 ms window |
+| `--extended` | 6 min 46 s | Long windows. The grid below was trained on this one |
+| `--detailed` | 10 min | Compressors, transient designers, saturation, rooms, whole plugin chains |
+
+`--detailed` has about twice the extended file's audio in which a quiet signal is still
+playing while the gear recovers from a loud one, plus percussive hits, slow level ramps
+and high notes. It is newer than the grid and no model has been trained on it yet.
+Training takes about 1.5x as long per epoch as the extended file. Add `--rate 192000`
+only if you will train a 192 kHz model: the audio content is the same at every rate.
 
 The reamp is the only manual step. Play `input_96k.wav` out of your interface into the
 device, record what comes back on another input, in one session at 96 kHz and 24-bit
@@ -257,11 +333,10 @@ fails before you spend time training.
 `nam-hires aliasing outputs/*/model.nam --max-frequency 20000` reports how much the
 finished model aliases.
 
-The official NAM GUI trainer won't accept hi-res or extended input files. Use `nam-full`
-as above.
+The official NAM trainer refuses 96 and 192 kHz input files. It does accept an extended
+or detailed file made with `--rate 48000`, because it only checks the first 17 and last
+9 seconds, but it trains its own short-window 48 kHz model. Use `nam-full` as above.
 
-Reproduce this README's results with `python experiments/run_ab.py --v3-input input.wav`
-and `python experiments/run_memory.py --v3-input input.wav --parallel`.
 More detail: [docs/source/tutorials/hires.rst](docs/source/tutorials/hires.rst).
 
 ### 2. Play the model (Windows)
@@ -375,7 +450,7 @@ So, best first:
 | Place | DAW | Inside the model | What you get |
 |-------|-----|------------------|--------------|
 | 1 | 192 kHz | 192 kHz | Least aliasing, and no resampling. The heaviest by far, for a gain over 2nd place you will most likely never hear. |
-| 2 | 96 kHz  | 96 kHz  | **The one to use.** No resampling, 29 dB less aliasing than plain NAM, cheap enough to play. |
+| 2 | 96 kHz  | 96 kHz  | **The one to use.** No resampling, about 21 dB less aliasing than plain NAM, cheap enough to play. |
 | 3 | 48 kHz  | 48 kHz  | Plain NAM. Not good, but at least nothing resamples. |
 | 4 | 48 kHz  | 96 or 192 kHz | **Avoid.** Measurably worse than plain NAM until the resampler is fixed. |
 | 4 | 96 kHz  | 192 kHz | **Avoid**, for the same reason. |
@@ -384,11 +459,10 @@ So, best first:
 resampler it is not a tie-breaker — it is the difference between the model's advantage
 arriving and being destroyed.
 
-**The one real step is 48 kHz to 96 kHz inside the model**: 29 dB less aliasing on
-the amp at an 85 ms window, measured. The grid has since answered what the next
-doubling is worth, and the answer is that it keeps paying in dB: 96 to 192 kHz is
-another 47 dB on that same model, -56 to -103. What it does not do is improve
-accuracy, which moves from 0.0054 to 0.0050. So 192 kHz buys more of something that
+**The one real step is 48 kHz to 96 kHz inside the model**: about 21 dB less aliasing
+on the amp, averaged over every model we trained. The next doubling keeps paying in dB:
+96 to 192 kHz is another 46 dB, from -54 to -100 on average. What it does not do is
+improve accuracy, which moves from 0.0054 to 0.0050 at an 85 ms window. So 192 kHz buys more of something that
 was already inaudible at 96, for more than double the CPU. That is why the
 recommendation above stops at 96.
 
@@ -456,6 +530,71 @@ learn, not an effect of the window. The differences between rates, which are 20 
 is about half the amplitude of the signal. The room is simply not inside an 85 ms
 window, and no sample rate rescues it: 0.2412 at 48 kHz, 0.2346 at 96, 0.2426 at 192.
 Reach for the window, not the rate.
+
+### Every window, rate and size
+
+Size is the channel count of the two layer arrays: 16/8 is stock NAM's, 24/12 is Large
+and 32/16 is XL. **A `~` means inferred, not measured**; everything else is a trained
+model scored like the grid, one run each at 200 epochs. Lower is better in every column.
+
+| Window | Rate | Size | ESR, amp | ESR, amp + cab + room | Worst ASR, amp (dB) | Error after a loud chord, amp (dB) | Recovery gap, amp (dB) | CPU |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 85 ms | 48 kHz | 16/8 | 0.0076 | ~0.241 | -32 | -11 | 2.1 | 11% |
+| 85 ms | 48 kHz | 24/12 | 0.0056 | 0.241 | -27 | -11 | 2.1 | 20% |
+| 85 ms | 48 kHz | 32/16 | ~0.0053 | ~0.241 | ~-31 | ~-11 | ~2.1 | 31% |
+| 85 ms | 48 kHz | 48/24 | 0.0043 | ~0.241 | -32 | -11 | 2.1 | 59% |
+| 85 ms | 96 kHz | 16/8 | 0.0069 | ~0.235 | -49 | -11 | 2.1 | 25% |
+| 85 ms | 96 kHz | 24/12 | 0.0054 | 0.235 | -56 | -10 | 2.1 | 46% |
+| 85 ms | 96 kHz | 32/16 | ~0.0051 | ~0.235 | ~-54 | ~-10 | ~2.1 | 70% |
+| 85 ms | 96 kHz | 48/24 | 0.0048 | ~0.235 | -52 | -10 | 2.1 | 134% |
+| 85 ms | 192 kHz | 16/8 | ~0.0064 | ~0.243 | ~-100 | ~-11 | ~2.1 | 55% |
+| 85 ms | 192 kHz | 24/12 | 0.0050 | 0.243 | -103 | -10 | 2.1 | 104% |
+| 85 ms | 192 kHz | 32/16 | ~0.0048 | ~0.243 | ~-100 | ~-10 | ~2.1 | 158% |
+| 85 ms | 192 kHz | 48/24 | ~0.0044 | ~0.243 | ~-100 | ~-10 | ~2.1 | 313% |
+| 341 ms | 48 kHz | 16/8 | ~0.0050 | ~0.022 | ~-31 | ~-12 | ~1.8 | 14% |
+| 341 ms | 48 kHz | 24/12 | 0.0036 | 0.016 | -30 | -13 | 1.7 | 25% |
+| 341 ms | 48 kHz | 32/16 | ~0.0026 | ~0.015 | ~-31 | ~-14 | ~1.6 | 38% |
+| 341 ms | 48 kHz | 48/24 | ~0.0016 | ~0.014 | ~-31 | ~-15 | ~1.3 | 75% |
+| 341 ms | 96 kHz | 16/8 | 0.0048 | 0.023 | -54 | -12 | 1.8 | 31% |
+| 341 ms | 96 kHz | 24/12 | 0.0034 | 0.016 | -50 | -13 | 1.7 | 56% |
+| 341 ms | 96 kHz | 32/16 | 0.0025 | ~0.016 | -58 | -14 | 1.6 | 86% |
+| 341 ms | 96 kHz | 48/24 | 0.0015 | 0.015 | -55 | -15 | 1.3 | 167% |
+| 341 ms | 192 kHz | 16/8 | ~0.0040 | ~0.024 | ~-100 | ~-13 | ~1.6 | 65% |
+| 341 ms | 192 kHz | 24/12 | 0.0028 | 0.017 | -96 | -14 | 1.5 | 121% |
+| 341 ms | 192 kHz | 32/16 | ~0.0020 | ~0.017 | ~-100 | ~-15 | ~1.4 | 186% |
+| 341 ms | 192 kHz | 48/24 | ~0.0013 | ~0.016 | ~-100 | ~-17 | ~1.1 | 358% |
+| 683 ms | 48 kHz | 16/8 | ~0.0044 | ~0.016 | ~-31 | ~-16 | ~1.5 | 15% |
+| 683 ms | 48 kHz | 24/12 | 0.0031 | 0.012 | -34 | -17 | 1.4 | 28% |
+| 683 ms | 48 kHz | 32/16 | ~0.0023 | ~0.011 | ~-31 | ~-17 | ~1.4 | 43% |
+| 683 ms | 48 kHz | 48/24 | ~0.0014 | ~0.010 | ~-31 | ~-19 | ~1.0 | 84% |
+| 683 ms | 96 kHz | 16/8 | ~0.0042 | ~0.016 | ~-54 | ~-15 | ~1.3 | 32% |
+| 683 ms | 96 kHz | 24/12 | 0.0030 | 0.012 | -59 | -16 | 1.3 | 61% |
+| 683 ms | 96 kHz | 32/16 | ~0.0021 | ~0.011 | ~-54 | ~-17 | ~1.2 | 93% |
+| 683 ms | 96 kHz | 48/24 | ~0.0013 | ~0.011 | ~-54 | ~-18 | ~0.8 | 182% |
+| 683 ms | 192 kHz | 16/8 | ~0.0035 | ~0.015 | ~-100 | ~-18 | ~1.1 | 70% |
+| 683 ms | 192 kHz | 24/12 | 0.0025 | 0.011 | -101 | -19 | 1.0 | 132% |
+| 683 ms | 192 kHz | 32/16 | ~0.0018 | ~0.011 | ~-100 | ~-19 | ~1.0 | 200% |
+| 683 ms | 192 kHz | 48/24 | ~0.0011 | ~0.010 | ~-100 | ~-21 | ~0.6 | 395% |
+
+What it shows:
+
+- **Window** decides whether slow behaviour can be learned at all. At 85 ms the recovery
+  gap is 2.1 dB at every size and rate, which means the model recovers nothing. For the
+  room, 341 ms cuts the error about 15x.
+- **Rate** decides aliasing, and little else.
+- **Size** improves accuracy on the amp, and more so with a long window: at 341 ms,
+  48/24 has under half the error of 24/12, but costs 3x the CPU. At 85 ms, or with the
+  room, a bigger model helps much less. It does not change aliasing.
+- **Best value:** 96 kHz, 341 ms, 24/12. If your CPU is tight, 16/8 costs about half as
+  much for about 40% more error, with the same aliasing.
+
+How the `~` values were inferred: accuracy and recovery take the 24/12 model at that
+window and rate and apply the size effect measured at 96 kHz (683 ms borrows the one from
+341 ms; an untrained size is interpolated between its neighbours). Aliasing is the average
+of the measured models at that rate. With the room at 85 ms, size is assumed not to
+matter. CPU was timed for every shape: the 24/12 figures are the ones above, the others
+are scaled from them by measured ratios. Differences of a few dB of aliasing, or of
+10 to 20% in ESR, are within run-to-run luck. Made by `experiments/run_sizes.py`.
 
 ### What the extended capture is worth
 

@@ -144,3 +144,7 @@ tests/resources/*.reapeaks
 experiments/work/
 experiments/work_memory/
 experiments/work_grid/
+experiments/work_seeds/
+experiments/work_sizes/
+# Generated capture inputs (large)
+capture_files/

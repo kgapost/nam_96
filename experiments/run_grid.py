@@ -738,7 +738,7 @@ def main():
     parser.add_argument(
         "--work", type=Path, default=REPO / "experiments" / "work_grid"
     )
-    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--epochs", type=int, default=800)
     parser.add_argument("--steps", default="data,train,convert,evaluate,report")
     parser.add_argument(
         "--only",

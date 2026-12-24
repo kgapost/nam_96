@@ -9,12 +9,16 @@ any harmonic above 24 kHz folds back ("aliases") into the audible band as
 inharmonic, un-amp-like noise. You hear it most on high notes played hard.
 
 A model that runs at 96 kHz represents harmonics up to 48 kHz correctly, and only
-harmonics above 72 kHz can fold back below 24 kHz. The official NAM plugin plays a
-96 kHz model at its own rate:
+harmonics above 72 kHz can fold back below 24 kHz.
+
+**Run the DAW at the model's rate.** The official NAM plugin always runs a 96 kHz
+model at 96 kHz:
 
 * With the DAW at 96 kHz, the model runs directly, with no resampling.
-* With the DAW at 48 kHz, the plugin upsamples to 96 kHz, runs the model, and
-  downsamples back. That is 2x oversampling of the model.
+* With the DAW at 48 kHz, the plugin resamples both ways, but its resampler has no
+  anti-aliasing filter. The harmonics above 24 kHz fold back at full level, and the
+  result measures worse than a plain 48 kHz model (worst case -23.4 dB against
+  -27.2 dB). ``plugin/host_test/README.md`` has the measurements.
 
 What changes at 96 kHz
 ----------------------
@@ -87,7 +91,9 @@ Steps
       $ nam-hires aliasing outputs/<timestamp>/model.nam my_48k_model.nam
 
    This plays pure tones (110 Hz to 4 kHz, at three levels) and reports the
-   aliasing-to-signal ratio (ASR) as heard at a 48 kHz host. Lower is better.
+   aliasing-to-signal ratio (ASR) with each model at its own rate. Lower is
+   better. ``--host-rate`` measures another rate through an ideal resampler; the
+   stock plugin's resampler does worse than that.
 
 Model sizes
 -----------
@@ -130,14 +136,15 @@ Worst ASR (4 kHz tone, loud)                    -28.6 dB       -44.8 dB
 ==============================================  =============  =============
 
 Accuracy is the same or slightly better, and aliasing on high notes is 16-27 dB
-lower.
+lower. The 96 kHz model's ASR here assumes an ideal resampler down to 48 kHz, which
+the stock plugin does not have.
 
 To reproduce this (the simulation needs about 5 GB of RAM; training takes about
 40 minutes on a GTX 1650):
 
 .. code-block:: console
 
-   $ python experiments/run_ab.py --v3-input input.wav
+   $ python experiments/run_ab.py --v3-input input.wav --epochs 100
 
 Long memory (341 ms), an optional switch
 ----------------------------------------
@@ -195,4 +202,4 @@ same time):
 
 .. code-block:: console
 
-   $ python experiments/run_memory.py --v3-input input.wav --parallel
+   $ python experiments/run_memory.py --v3-input input.wav --epochs 100 --parallel

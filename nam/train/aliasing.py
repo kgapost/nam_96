@@ -12,10 +12,12 @@ Tones are placed exactly on FFT bins with an odd bin index, so every harmonic an
 every alias falls exactly on a bin (no window or leakage needed), and aliases
 almost never coincide with harmonic bins.
 
-A model whose sample rate differs from the host's is run the way the NAM plugin
-runs it: the tone is generated at the model's rate (identical to upsampling a
-band-limited host-rate tone), and the model's output is resampled to the host rate
-(which removes everything above the host's Nyquist frequency) before analysis.
+By default a .nam file is measured at its own rate, with no resampling. If a
+different host rate is given, the resampling is ideal: the tone is generated at the
+model's rate (identical to upsampling a band-limited host-rate tone), and the
+model's output is resampled to the host rate with a filter that removes everything
+above the host's Nyquist frequency. The stock NAM plugin has no such filter, so it
+aliases more than this reports; `plugin/host_test` measures the plugin itself.
 """
 
 import json as _json
@@ -150,12 +152,18 @@ def settle_seconds_for(model, model_rate: float, margin_seconds: float = 0.1) ->
     return max(_SETTLE_SECONDS, receptive_field / model_rate + margin_seconds)
 
 
-def measure_nam_file(path, host_rate: float = 48_000.0, **kwargs) -> _Dict:
+def measure_nam_file(path, host_rate: _Optional[float] = None, **kwargs) -> _Dict:
+    """
+    :param host_rate: Rate the model is heard at. `None` means the model's own
+        rate. Any other rate goes through an ideal resampler.
+    """
     from ..models._from_nam import init_from_nam as _init_from_nam
 
     with open(path, "r") as fp:
         model = _init_from_nam(_json.load(fp))
     model_rate = model.sample_rate or 48_000.0
+    if host_rate is None:
+        host_rate = model_rate
     kwargs.setdefault("settle_seconds", settle_seconds_for(model, model_rate))
     return measure(
         process_for_nam_model(model), model_rate, host_rate=host_rate, **kwargs
@@ -168,6 +176,11 @@ def format_report(result: _Dict, name: str = "") -> str:
         f"{result['host_rate']:.0f} Hz): mean ASR {result['mean_asr_db']:.1f} dB, "
         f"worst {result['max_asr_db']:.1f} dB"
     ]
+    if result["model_rate"] != result["host_rate"]:
+        lines.append(
+            "  NOTE: assumes an ideal resampler. The stock NAM plugin's has no "
+            "anti-aliasing filter and does worse; run the host at the model's rate."
+        )
     amplitudes = sorted({r["amplitude"] for r in result["tones"]})
     header = "  f0 (Hz) " + "".join(f"| amp {a:<5g}" for a in amplitudes)
     lines.append(header)

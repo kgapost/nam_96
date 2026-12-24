@@ -1,6 +1,6 @@
 # Does the plugin actually deliver what the model is worth?
 
-A model that aliases 29 dB less is worth nothing if the thing playing it folds
+A model that aliases 21 dB less is worth nothing if the thing playing it folds
 the difference straight back. These are the harnesses that settled that, by
 running audio through the NeuralAmpModelerPlugin's **own** `ResamplingNAM`
 rather than by reading its source.

@@ -127,7 +127,7 @@ def main():
     parser.add_argument(
         "--work", type=Path, default=REPO / "experiments" / "work", help="Work folder"
     )
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=800)
     parser.add_argument("--steps", default="data,train,evaluate")
     args = parser.parse_args()
     steps = set(args.steps.split(","))

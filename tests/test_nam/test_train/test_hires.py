@@ -217,6 +217,33 @@ class TestPrepare(object):
 class TestExtended(object):
     """The extended input: v3 plus material for gear with long memory."""
 
+    def test_first_extension_is_frozen(self):
+        """The README's grid was trained on it; it must never change."""
+        from nam.train import extended
+
+        x, start, validation_start = extended.build(_synthetic_v3(factor=1))
+        assert (len(x), start, validation_start) == (19466454, 8688000, 17739092)
+        rms = np.sqrt(np.mean(x[start:validation_start] ** 2))
+        assert rms == pytest.approx(0.086991847, rel=1e-6)
+
+    def test_detailed_layout(self):
+        from nam.train import extended
+
+        v3 = _synthetic_v3(factor=1)
+        x, train_start, validation_start = extended.build_detailed(v3)
+        rate = extended.RATE
+        assert len(x) == 600 * rate
+        assert np.array_equal(x[:train_start], v3[: 181 * rate])
+        assert np.array_equal(x[-9 * rate :], v3[-9 * rate :])
+        # The loader needs silence before validation starts
+        assert np.all(x[validation_start - rate // 2 : validation_start] == 0.0)
+        assert np.abs(x[train_start : -9 * rate]).max() < 10 ** (-1 / 20) + 1e-9
+        assert np.array_equal(x, extended.build_detailed(v3)[0])
+
+    def test_extended_and_detailed_are_exclusive(self, tmp_path):
+        with pytest.raises(hires.HiResError):
+            hires.make_input("a.wav", tmp_path / "b.wav", extended=True, detailed=True)
+
     def test_build_layout(self):
         from nam.train import extended
 
@@ -275,6 +302,19 @@ class TestAliasing(object):
             lambda x: 0.5 * x, 48_000, fundamentals=(440.0, 3_000.0), amplitudes=(0.3,)
         )
         assert r["max_asr_db"] < -100.0
+
+    def test_nam_file_is_measured_at_its_own_rate_by_default(self, monkeypatch):
+        path = Path(__file__).parents[2] / "resources/models/identity/linear_1.nam"
+        seen = []
+
+        def fake_measure(process, model_rate, host_rate, **kwargs):
+            seen.append((model_rate, host_rate))
+
+        monkeypatch.setattr(aliasing, "measure", fake_measure)
+        aliasing.measure_nam_file(path)
+        aliasing.measure_nam_file(path, host_rate=96_000.0)
+        assert seen[0][0] == seen[0][1]
+        assert seen[1][1] == 96_000.0
 
     def test_oversampling_reduces_aliasing_of_a_clipper(self):
         """

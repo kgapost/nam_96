@@ -4,9 +4,12 @@ Capture and train NAMs at high sample rates (e.g. 96 kHz) to reduce aliasing.
 Why: a NAM's nonlinear activations create harmonics. At 48 kHz, every harmonic
 above 24 kHz folds back ("aliases") into the audible band as inharmonic noise.
 At 96 kHz, harmonics up to 48 kHz are represented correctly, and only harmonics
-above 72 kHz can fold back below 24 kHz. The official NAM plugin plays such a
-model at its own rate: at a 96 kHz host it runs directly; at a 48 kHz host it
-upsamples to 96 kHz, runs the model, and downsamples back (2x oversampling).
+above 72 kHz can fold back below 24 kHz.
+
+Run the host at the model's rate. The official NAM plugin always runs a model at
+the model's own rate, resampling if the host's differs, but its resampler has no
+anti-aliasing filter: a 96 kHz model at a 48 kHz host measures worse than a plain
+48 kHz model (see `plugin/host_test/README.md`).
 
 Workflow (see `docs/source/tutorials/hires.rst`):
 
@@ -153,6 +156,7 @@ def make_input(
     rate: int = DEFAULT_HIRES_SAMPLE_RATE,
     force: bool = False,
     extended: bool = False,
+    detailed: bool = False,
 ) -> _Path:
     """
     Make a hi-res reamp file from the standard 48 kHz NAM input file (v3).
@@ -164,8 +168,13 @@ def make_input(
     :param force: Allow input files that aren't recognized as NAM v3.
     :param extended: Insert extra material for gear with long memory (see
         `nam.train.extended`). About 6.8 minutes instead of 3.2.
+    :param detailed: Insert the larger extension instead, for detailed captures of
+        gear and plugin chains with compressors, transient designers and
+        saturation. 10 minutes.
     :return: Path to the written file
     """
+    if extended and detailed:
+        raise HiResError("Choose either the extended or the detailed input, not both.")
     destination_path = _Path(destination_path)
     factor = rate_factor(rate)
     x, info = _wav_to_np(source_path, info=True)
@@ -186,13 +195,16 @@ def make_input(
             raise HiResError(msg + " Use --force to convert it anyway.")
         print("WARNING: " + msg)
     layout = None
-    if extended:
+    if extended or detailed:
         from . import extended as _extended
 
-        x, ext_train_start, ext_validation_start = _extended.build(x)
+        build = _extended.build_detailed if detailed else _extended.build
+        x, ext_train_start, ext_validation_start = build(x)
         layout = {
             "name": "v3+extension",
-            "extension_version": _extended.VERSION,
+            "extension_version": (
+                _extended.DETAILED_VERSION if detailed else _extended.VERSION
+            ),
             "extension_train_start_seconds": ext_train_start / STANDARD_SAMPLE_RATE,
             "extension_validation_start_seconds": ext_validation_start
             / STANDARD_SAMPLE_RATE,
@@ -552,7 +564,14 @@ def main(argv=None):
     p_make.add_argument(
         "--force", action="store_true", help="Convert even if not the v3 file"
     )
-    p_make.add_argument(
+    p_make_kind = p_make.add_mutually_exclusive_group()
+    p_make_kind.add_argument(
+        "--detailed",
+        action="store_true",
+        help="10 minutes: the most complete input, for detailed captures of gear and "
+        "plugin chains (compressors, transient designers, saturation, rooms)",
+    )
+    p_make_kind.add_argument(
         "--extended",
         action="store_true",
         help="Add material for gear with long memory (compressors, sag, room mics)",
@@ -601,8 +620,10 @@ def main(argv=None):
     p_alias.add_argument(
         "--host-rate",
         type=float,
-        default=48_000.0,
-        help="Rate the model is heard at (the plugin resamples to/from the model rate)",
+        default=None,
+        help="Rate the model is heard at. Default: the model's own rate, with no "
+        "resampling. Any other rate assumes an ideal resampler, which the stock "
+        "plugin does not have, so its real result is worse",
     )
     p_alias.add_argument(
         "--max-frequency",
@@ -628,6 +649,7 @@ def main(argv=None):
                 rate=args.rate,
                 force=args.force,
                 extended=args.extended,
+                detailed=args.detailed,
             )
         elif args.command == "prepare":
             prepare(

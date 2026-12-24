@@ -343,7 +343,7 @@ def _envelope_db(signal, rate, frame_ms=FRAME_MS):
     return 10 * np.log10(np.mean(frames**2, axis=1) + 1e-300)
 
 
-def recovery_curves(model, device):
+def recovery_curves(model, device, rate=RATE):
     """
     {(tone, chord level): gain reduction in dB per 10 ms frame}, plus the gear's
     own curve, measured exactly as the long-memory figure measures it.
@@ -351,17 +351,17 @@ def recovery_curves(model, device):
     out = {}
     for description, probe48, _, event48 in run_grid.probe_signals_48k():
         key = (description["tone_hz"], description["chord_level"])
-        lead = np.zeros(int(np.ceil(model.receptive_field * 48_000 / RATE)) + 48_000)
+        lead = np.zeros(int(np.ceil(model.receptive_field * 48_000 / rate)) + 48_000)
         padded48 = np.concatenate([lead, probe48])
         truth = np.asarray(
             virtual_amp.rig_outputs(
-                padded48, rates=(RATE,), rigs={RIG: virtual_amp.RIGS[RIG]}
-            )[RIG][RATE],
+                padded48, rates=(rate,), rigs={RIG: virtual_amp.RIGS[RIG]}
+            )[RIG][rate],
             dtype=np.float64,
         )
-        x = virtual_amp.resample_audio(padded48, 48_000, RATE)
+        x = virtual_amp.resample_audio(padded48, 48_000, rate)
         n = min(len(x), len(truth))
-        event = int(round((len(lead) + event48) * RATE / 48_000))
+        event = int(round((len(lead) + event48) * rate / 48_000))
         pred = run_grid._predict(
             model, torch.Tensor(np.asarray(x[:n], dtype=np.float32)), device
         )
@@ -372,13 +372,13 @@ def recovery_curves(model, device):
     return out
 
 
-def recovery_gap(model, device, chord_level=0.6):
+def recovery_gap(model, device, chord_level=0.6, rate=RATE):
     """
     Mean |model - gear| over the gain-recovery curve, 85-341 ms after a loud
     chord, averaged over both probe tones. This is the number the long-memory
     figure shows as the distance between a coloured line and the black one.
     """
-    curves = recovery_curves(model, device)
+    curves = recovery_curves(model, device, rate)
     ms0, ms1 = PROBE_WINDOW_MS
     gaps, model_db, gear_db = [], [], []
     for tone_hz in sorted({k[0] for k in curves}):
@@ -386,8 +386,8 @@ def recovery_gap(model, device, chord_level=0.6):
         without = curves[(tone_hz, None)]
         traces = {}
         for who in ("gear", "model"):
-            a = _envelope_db(with_chord[who], RATE)
-            b = _envelope_db(without[who], RATE)
+            a = _envelope_db(with_chord[who], rate)
+            b = _envelope_db(without[who], rate)
             n = min(len(a), len(b))
             traces[who] = (a[:n] - b[:n])
         n = min(len(traces["gear"]), len(traces["model"]))

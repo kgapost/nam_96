@@ -5,25 +5,40 @@ and remember longer.
 
 ## Why
 
-A standard NAM has two problems:
+A standard NAM has five problems:
 
 - **It aliases.** Distortion makes new high sounds. At 48 kHz, some are too high to fit,
   so they fold back down onto wrong notes. You hear grit or buzz.
 - **It forgets fast.** It only sees the last 85 ms. Compressors, power-supply sag and
   rooms last much longer.
+- **It hears too little.** The standard input file is about 3 minutes long. Slow gear and
+  rooms need more examples than that.
+- **It hears the wrong things.** That file has almost no pauses after loud playing, and
+  little quiet sound right after loud sound. That is where you hear a compressor let go or
+  a room ring out. A model can't learn what it never hears.
+- **It stops learning too early.** Training goes through the file 100 times (100
+  "epochs"). The model is still improving at that point.
 
-nam_96 fixes them with a higher sample rate and a longer memory (the "window"):
+nam_96 makes five changes, one for each problem:
 
-| | Standard | nam_96 | |
-|---|---:|---:|---|
-| Aliasing, amp | −33 dB at 48 kHz | **−54 dB at 96 kHz** | 21 dB less |
-| Error, amp + cab + room | 0.2346 at 85 ms | **0.0165 at 341 ms** | 14x less |
+| | Change | Standard NAM | nam_96 | What we measured |
+|---|---|---|---|---|
+| 1 | **Higher sample rate** | 48 kHz | 96 kHz | Aliasing, amp: −33 to **−54 dB** |
+| 2 | **Longer memory** (the "window") | 85 ms | 341 ms | Error, amp + cab + room: 0.2346 to **0.0165** |
+| 3 | **More training data** | 3 min | 7 or 10 min | Error, amp + cab + room: 0.0194 to **0.0120** with the 7 min file |
+| 4 | **Better training data** | Mostly normal playing | Adds stops, level jumps, sweeps, and quiet sound after loud sound | Error, amp: 0.0030 to **0.0025** when quiet sound, not silence, follows the loud bursts |
+| 5 | **More epochs** | 100 | 800 | Error, amp: 0.0034 to **0.0014** from 200 to 400 epochs |
 
-Lower is better. All results here come from simulated gear. The aliasing row is an
-average over many models. The error row is one pair of 96 kHz models.
+Lower is better. Each row is its own test, so the gains do not simply add up. All results
+come from simulated gear. Row 1 is an average over many models, the others compare single
+96 kHz models. The 7 min file in row 3 also has better material, so part of that gain
+belongs to change 4. The 10 min file is new and no model has been trained on it yet.
 
-**What to use:** 96 kHz, 341 ms window, Large (24/12) model. Use 683 ms for rooms and
-long decays. For a plain amp or pedal, 85 ms is enough.
+Changes 3, 4 and 5 only make training longer. They cost no extra CPU when you play.
+
+**What to use:** 96 kHz, 341 ms window, Large (24/12) model, 800 epochs. Use 683 ms for
+rooms and long decays. For a plain amp or pedal, 85 ms and the standard input file are
+enough.
 
 > **Set your DAW to the model's sample rate.** The stock plugin has no anti-aliasing
 > filter when it changes rates. A 96 kHz model in a 48 kHz session sounds *worse* than a
@@ -56,7 +71,7 @@ to the WAV.
 |---|---|---|
 | `input_standard_96k.wav` | 3 min 10 s | A plain amp or pedal |
 | `input_extended_96k.wav` | 6 min 46 s | Long windows. Our tests used this one |
-| `input_detailed_96k.wav` | 10 min | Compressors, transient designers, saturation, rooms, plugin chains. New: no model has been trained on it yet |
+| `input_detailed_96k.wav` | 10 min | Compressors, transient designers, saturation, rooms, plugin chains |
 
 There are 48 and 192 kHz versions too. The sound is the same. Pick the rate you want your
 model to run at.
@@ -210,9 +225,8 @@ number is enough: ESR can look fine while aliasing is still bad.
   recovery after a loud chord. A longer window helps, but none gets it fully right.
 - **Model size** improves the amp, mostly with long windows. It costs a lot of CPU and
   does not change aliasing.
-- **More epochs** help a lot, and cost no CPU when you play. Stock NAM uses 100, we use 800.
-- **More audio** helps slow gear and rooms, not a plain amp. The *kind* matters: quiet
-  sound must keep playing right after loud sound.
+- **More epochs** help a lot.
+- **More audio** helps slow gear and rooms, not a plain amp. The *kind* of audio matters too.
 - **Not solved:** the very quiet end of a room's tail, after the playing stops.
 
 ![Gain recovery after a loud chord](experiments/results/memory_probe.png)
